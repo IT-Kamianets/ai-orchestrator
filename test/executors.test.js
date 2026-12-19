@@ -1,0 +1,137 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createAgent, defineTool } from '@wawjs/ai-core';
+import { scriptedProvider, textStep, toolStep } from '@wawjs/ai-core/testing';
+import {
+	agentExecutor,
+	createOrchestrator,
+	createRegistry,
+	createRouter,
+	defineExecutor,
+	MemoryTaskStore,
+	orchestratorTools,
+	parseReport,
+	planTools,
+	remoteExecutor,
+	routedProvider,
+	serveTasks,
+} from '../dist/index.js';
+
+const shell = defineTool({
+	name: 'shell.run',
+	description: 'runs a command',
+	input: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
+	access: ['execute'],
+	run: ({ command }) => (command === 'npm test' ? 'pass 31' : { output: 'not found', isError: true }),
+});
+
+const reportText = (o) => `Done.\n\`\`\`json\n${JSON.stringify(o)}\n\`\`\``;
+
+test('parseReport reads the last JSON block', () => {
+	assert.deepEqual(parseReport('x ```json\n{"ok": true, "summary": "s", "changedFiles": ["a.ts"]}\n```'), { ok: true, summary: 's', changedFiles: ['a.ts'] });
+	assert.equal(parseReport('no report'), undefined);
+});
+
+function setup(steps) {
+	const model = scriptedProvider(steps, 'qwen3:8b');
+	const router = createRouter(createRegistry([{ id: 'pc', provider: model }]));
+	const agent = createAgent({ name: 'coder', provider: routedProvider({ router }), tools: [shell] });
+	return { model, router, agent };
+}
+
+test('the agent executor counts a check only when a tool call shows it', async () => {
+	const { router, agent, model } = setup([
+		toolStep('shell.run', { command: 'npm test' }),
+		textStep(reportText({ ok: true, summary: 'Added the endpoint.', changedFiles: ['src/api.ts'], checks: [{ name: 'npm test', ok: true }, { name: 'npm run lint', ok: true }] })),
+	]);
+	const o = createOrchestrator({ router, executors: [agentExecutor({ agent })] });
+	const plan = await o.handle('add the endpoint', {
+		tasks: [{ id: 'api', title: 'API', objective: 'add the endpoint', checks: ['npm test'] }],
+		approve: async () => ({ approved: true }),
+	});
+	const t = plan.tasks[0];
+	assert.equal(t.state, 'succeeded');
+	assert.deepEqual(t.result.checks.map((c) => [c.name, c.ok]), [['npm test', true]]);
+	assert.deepEqual(t.result.changedFiles, ['src/api.ts']);
+	assert.match(t.result.evidence[0], /shell.run: pass 31/);
+	assert.match(model.requests[0].messages[0].content[0].text, /Task api: API/);
+	assert.equal(model.requests[0].model, 'qwen3:8b');
+});
+
+test('a claimed check without a tool call fails the task, and no report is not success', async () => {
+	const { router, agent } = setup([
+		textStep(reportText({ ok: true, summary: 'Tests pass, trust me.', checks: [{ name: 'npm test', ok: true }] })),
+		textStep('I did it.'),
+	]);
+	const o = createOrchestrator({ router, executors: [agentExecutor({ agent })], limits: { maxAttempts: 2 } });
+	const plan = await o.handle('x', { tasks: [{ id: 'a', title: 'A', objective: 'a', checks: ['npm test'] }] });
+	const t = plan.tasks[0];
+	assert.equal(t.state, 'failed');
+	assert.equal(t.attempts.length, 2);
+	assert.match(t.result.unresolved.join(' '), /no result report/);
+});
+
+test('a remote environment runs the task and answers; a repeated send is not run twice', async () => {
+	const folder = await mkdtemp(join(tmpdir(), 'remote-'));
+	let runs = 0;
+	const unity = defineExecutor({
+		name: 'vroom',
+		usesModel: false,
+		execute: async (c) => (runs++, { ok: true, summary: `placed for ${c.task.objective}`, checks: [{ name: 'scene read-back', ok: true }] }),
+	});
+	const server = await serveTasks({ executor: unity, folder, port: 0, token: 'secret' });
+	try {
+		const remote = remoteExecutor({ name: 'unity-pc', url: server.url, token: 'secret' });
+		const o = createOrchestrator({ router: createRouter(createRegistry()), executors: [remote] });
+		const plan = await o.handle('put a sofa', { tasks: [{ id: 'sofa', title: 'Sofa', objective: 'a sofa by the window' }] });
+		assert.equal(plan.state, 'succeeded');
+		assert.equal(plan.tasks[0].result.summary, 'placed for a sofa by the window');
+
+		// The reply got lost and the coordinator asks again: the stored reply comes back.
+		const again = await fetch(`${server.url}/v1/tasks`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json', authorization: 'Bearer secret' },
+			body: JSON.stringify({ planId: plan.id, dataClass: 'internal', task: plan.tasks[0], inputs: {} }),
+		}).then((r) => r.json());
+		assert.equal(again.result.summary, 'placed for a sofa by the window');
+		assert.equal(runs, 1);
+
+		const inspected = await remote.inspect({ plan, task: plan.tasks[0], signal: AbortSignal.timeout(5000) });
+		assert.equal(inspected.done, true);
+		assert.equal((await fetch(`${server.url}/v1/tasks/x/y`)).status, 401);
+	} finally {
+		await server.close();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test('serveTasks needs a token beyond this computer', async () => {
+	await assert.rejects(serveTasks({ executor: defineExecutor({ name: 'x', execute: async () => ({ ok: true, summary: '' }) }), folder: tmpdir(), host: '0.0.0.0', port: 0 }), /token is required/);
+});
+
+test('plan.set and plan.done keep the session plan in the task store', async () => {
+	const store = new MemoryTaskStore();
+	const [set, done] = planTools(store);
+	const ctx = { sessionId: 's_1', callId: 'c', signal: AbortSignal.timeout(1000), cwd: '.' };
+	assert.match(await set.run({ steps: ['edit', 'test'] }, ctx), /Now do only step 1/);
+	assert.match(await done.run({ note: 'edited' }, ctx), /\[x\] 1\. edit\n\[ \] 2\. test/);
+	const plan = await store.get('session-s_1');
+	assert.equal(plan.tasks[0].result.summary, 'edited');
+	assert.match(await done.run({}, ctx), /All steps are done/);
+	assert.equal((await store.get('session-s_1')).state, 'succeeded');
+	assert.equal((await done.run({}, { ...ctx, sessionId: 'other' })).isError, true);
+});
+
+test('tasks.delegate runs a plan from inside an agent turn and reports it', async () => {
+	const worker = defineExecutor({ name: 'code', execute: async (c) => ({ ok: true, summary: `did ${c.task.id}` }) });
+	const o = createOrchestrator({ router: createRouter(createRegistry([{ id: 'pc', provider: scriptedProvider([], 'm') }])), executors: [worker] });
+	const lead = scriptedProvider([toolStep('tasks.delegate', { request: 'build the feature' }), textStep('Delegated.')], 'lead');
+	const agent = createAgent({ name: 'lead', provider: lead, tools: orchestratorTools(o) });
+	const result = await agent.run('build the feature');
+	const out = result.events.find((e) => e.type === 'tool_result');
+	assert.equal(out.isError, false);
+	assert.match(out.output, /\[x\] t1\. build the feature .*: did t1/);
+});

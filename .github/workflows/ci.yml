@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: 24
+
+jobs:
+  changeset:
+    name: Changeset
+    # A pull request that changes what ships needs a changeset: its text becomes the changelog entry, linked to
+    # the pull request. The release pull request of Changesets consumes them, so it is skipped. The files in
+    # the package `files` list ship.
+    if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'changeset-release/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check for a changeset
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
+          shipped="$(echo "$changed" | grep -E '^(src/|package\.json$|README\.md$|AI\.md$|BREAKING\.md$|LICENSE$)' || true)"
+          changesets="$(git diff --name-only --diff-filter=A "$BASE_SHA"...HEAD -- '.changeset/*.md' | grep -v '^\.changeset/README\.md$' || true)"
+
+          if [ -n "$changesets" ]; then
+            {
+              echo "## Changes in this pull request"
+              for file in $changesets; do
+                echo
+                awk 'n >= 2; /^---$/ { n++ }' "$file"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ -n "$shipped" ]; then
+            echo "::error::This pull request changes what ships but has no changeset. Add one (see CONTRIBUTING.md), or 'npx changeset --empty' if it releases nothing."
+            echo "$shipped"
+            exit 1
+          fi
+
+          echo "Nothing that ships changed; no changeset needed."
+
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build and test
+        run: npm test
+      - name: Check what the release would publish
+        run: node scripts/release.mjs --dry-run --skip-build
+
+  preview:
+    name: Preview release
+    # An installable build of this pull request (`npm install https://pkg.pr.new/...`), to try the package before the
+    # release. Needs the pkg.pr.new GitHub App on the repository.
+    if: github.event_name == 'pull_request'
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Publish a preview package (pkg.pr.new)
+        run: npm run release:preview

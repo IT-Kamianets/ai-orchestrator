@@ -1,0 +1,189 @@
+/**
+ * serveTasks: the receiving side of remoteExecutor. Another environment (a server, the PC that hosts
+ * Unity) runs tasks it receives with its own executor and tools and answers with the result. It keeps
+ * a local record per task, so a task sent twice after a lost reply is not run twice.
+ */
+import { timingSafeEqual } from 'node:crypto';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import type { Approver } from '@wawjs/ai-core';
+import type { ExecutionContext, Executor, RemoteTaskReply, RemoteTaskRequest } from './executor.js';
+import type { Router } from './route.js';
+import type { Plan, TaskResult, Usage } from './types.js';
+
+export interface ServeTasksOptions {
+	executor: Executor;
+	/** Where task records are kept, such as `~/.<agent>/remote-tasks`. */
+	folder: string;
+	/** Default 53090. 0 picks a free port. */
+	port?: number;
+	/** Default 127.0.0.1. Any other address needs a token. */
+	host?: string;
+	token?: string;
+	/** For executors that use a model. */
+	router?: Router;
+	/** Approvals on this host, such as the terminal of the person at that PC. Without one, privileged tools are refused. */
+	approve?: Approver;
+	/** Largest request body in bytes. Default 1 MB. */
+	maxBody?: number;
+}
+
+export interface TaskServer {
+	server: Server;
+	url: string;
+	close(): Promise<void>;
+}
+
+interface TaskRecord {
+	state: 'running' | 'done';
+	result?: TaskResult;
+	usage?: Usage;
+	updatedAt: string;
+}
+
+const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
+const safe = (s: string) => s.replace(/[^\w.-]/g, '_').slice(0, 100);
+
+export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer> {
+	const host = options.host ?? '127.0.0.1';
+	if (!LOOPBACK.has(host) && !options.token) throw new Error('serveTasks: a token is required when listening beyond this computer');
+	const maxBody = options.maxBody ?? 1_000_000;
+	const running = new Map<string, Promise<RemoteTaskReply>>();
+	const file = (planId: string, taskId: string) => join(options.folder, `${safe(planId)}__${safe(taskId)}.json`);
+
+	const read = async (planId: string, taskId: string): Promise<TaskRecord | undefined> => {
+		try {
+			return JSON.parse(await readFile(file(planId, taskId), 'utf8')) as TaskRecord;
+		} catch {
+			return undefined;
+		}
+	};
+	const write = async (planId: string, taskId: string, record: TaskRecord) => {
+		await mkdir(options.folder, { recursive: true });
+		const target = file(planId, taskId);
+		await writeFile(`${target}.tmp`, JSON.stringify(record), 'utf8');
+		await rename(`${target}.tmp`, target);
+	};
+
+	const authorized = (req: IncomingMessage) => {
+		if (!options.token) return true;
+		const given = Buffer.from(req.headers.authorization ?? '');
+		const wanted = Buffer.from(`Bearer ${options.token}`);
+		return given.length === wanted.length && timingSafeEqual(given, wanted);
+	};
+
+	const send = (res: ServerResponse, status: number, body: unknown) => {
+		res.writeHead(status, { 'content-type': 'application/json' });
+		res.end(JSON.stringify(body));
+	};
+
+	const body = (req: IncomingMessage) =>
+		new Promise<unknown>((resolve, reject) => {
+			let size = 0;
+			const chunks: Buffer[] = [];
+			req.on('data', (c: Buffer) => {
+				size += c.length;
+				if (size > maxBody) {
+					reject(new Error('too large'));
+					req.destroy();
+				} else chunks.push(c);
+			});
+			req.on('end', () => {
+				try {
+					resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+				} catch {
+					reject(new Error('bad json'));
+				}
+			});
+			req.on('error', reject);
+		});
+
+	const run = async (request: RemoteTaskRequest, signal: AbortSignal): Promise<RemoteTaskReply> => {
+		const { planId, task } = request;
+		const usage: Usage = { inputTokens: 0, outputTokens: 0 };
+		await write(planId, task.id, { state: 'running', updatedAt: new Date().toISOString() });
+		const plan: Plan = {
+			id: planId,
+			prompt: '',
+			dataClass: request.dataClass,
+			classification: { intent: 'action', confidence: 1, tier: task.need?.tier ?? 'medium', reason: 'remote task' },
+			state: 'running',
+			tasks: [task],
+			replans: 0,
+			createdAt: task.createdAt,
+			updatedAt: task.updatedAt,
+		};
+		const context: ExecutionContext = {
+			plan,
+			task,
+			inputs: request.inputs ?? {},
+			signal,
+			...(options.router ? { router: options.router } : {}),
+			...(options.approve ? { approve: options.approve } : {}),
+			usage: (u) => {
+				usage.inputTokens += u.inputTokens;
+				usage.outputTokens += u.outputTokens;
+			},
+		};
+		if (options.router && options.executor.usesModel !== false) {
+			context.decision = options.router.select({ ...task.need, dataClass: request.dataClass, tier: task.need?.tier ?? 'medium' });
+		}
+		let result: TaskResult;
+		try {
+			result = await options.executor.execute(context);
+			const extra = (await options.executor.verify?.(context, result)) ?? [];
+			if (extra.length) result = { ...result, checks: [...(result.checks ?? []), ...extra], ok: result.ok && extra.every((c) => c.ok) };
+		} catch (error) {
+			result = { ok: false, summary: `Failed on the remote host: ${error instanceof Error ? error.message : String(error)}` };
+		}
+		const reply: RemoteTaskReply = { result, usage };
+		await write(planId, task.id, { state: 'done', result, usage, updatedAt: new Date().toISOString() });
+		return reply;
+	};
+
+	const server = createServer(async (req, res) => {
+		try {
+			if (!authorized(req)) return send(res, 401, { error: 'unauthorized' });
+			const url = new URL(req.url ?? '/', 'http://local');
+			const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+			if (req.method === 'GET' && parts.length === 4 && parts[0] === 'v1' && parts[1] === 'tasks') {
+				const key = `${parts[2]}/${parts[3]}`;
+				const record = await read(parts[2]!, parts[3]!);
+				if (!record) return send(res, 404, { error: 'not_found' });
+				return send(res, 200, running.has(key) ? { ...record, state: 'running' } : record);
+			}
+			if (req.method === 'POST' && url.pathname === '/v1/tasks') {
+				const request = (await body(req)) as RemoteTaskRequest;
+				if (!request?.planId || !request.task?.id || !request.task.objective) return send(res, 400, { error: 'bad_request' });
+				const key = `${request.planId}/${request.task.id}`;
+				const stored = await read(request.planId, request.task.id);
+				// A repeated send after a lost reply gets the stored reply, not a second run.
+				if (stored?.state === 'done' && stored.result) return send(res, 200, { result: stored.result, usage: stored.usage });
+				let job = running.get(key);
+				if (!job) {
+					const controller = new AbortController();
+					job = run(request, controller.signal).finally(() => running.delete(key));
+					running.set(key, job);
+				}
+				return send(res, 200, await job);
+			}
+			send(res, 404, { error: 'not_found' });
+		} catch (error) {
+			send(res, 400, { error: error instanceof Error ? error.message : 'bad_request' });
+		}
+	});
+
+	await new Promise<void>((resolve, reject) => {
+		server.once('error', reject);
+		server.listen(options.port ?? 53090, host, () => resolve());
+	});
+	const address = server.address() as AddressInfo;
+	const shown = address.family === 'IPv6' ? `[${address.address}]` : address.address;
+	return {
+		server,
+		url: `http://${shown}:${address.port}`,
+		close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+	};
+}
