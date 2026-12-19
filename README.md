@@ -63,7 +63,7 @@ Or give the agent the tools: `orchestratorTools(orchestrator)` adds `tasks.deleg
 | Fail | Two failures in a row rest an endpoint for 30 seconds. A call that fails before its first chunk moves to the next model; half an answer is never retried. |
 | Data | `public` < `internal` < `restricted`. Cloud endpoints take up to `internal` by default, devices of the user `restricted`. Restricted content never moves to a cloud model unless its endpoint allows it. |
 | Phones | A phone's models take only prompts that came from that phone (`origin`), or work only phones can do (a capability no other device has). |
-| Pin | A pinned model stays; another endpoint that serves the same model may take it. |
+| Pin | A full key (`pc/qwen3:8b`) pins that endpoint and never moves; a model ID alone may run on any endpoint that serves it. Tasks pin the key the orchestrator chose under the plan's data class. |
 
 ## Plans and tasks
 
@@ -76,7 +76,7 @@ attempt with its executor, model, endpoint, device, time, usage, outcome and err
   a Unity scene) never run at the same time.
 - **Evidence**: a result with a failed check is a failure, whatever the model says. `agentExecutor` counts a
   required check (`npm test`) only when a tool call in the run shows it.
-- **Retries**: a clean failed result runs again (on another model when there is one) up to `maxAttempts` (default 2).
+- **Retries**: an inspected run counts only when its result passed; a run that failed runs again within the limit. A clean failed result runs again (on another model when there is one) up to `maxAttempts` (default 2).
   A thrown error such as a timeout or a lost reply may have left changes: the executor's `inspect` reads the real
   state first; without it only an `idempotent` task runs again, the rest wait for `retry(planId, taskId)`.
 - **Re-planning**: a task that failed for good goes back to the planner once (`maxReplans`); its dependents wait for
@@ -92,7 +92,7 @@ attempt with its executor, model, endpoint, device, time, usage, outcome and err
 |---|---|
 | `agentExecutor({ agent })` | Runs a task as a fresh session of an ai-core agent on this host, on the routed model, with only the task, its context and the results it depends on. Reads the JSON report at the end of the answer. |
 | `remoteExecutor({ name, url, token })` | Sends the task to another environment and waits for its reply. The other side runs it with its own tools on its own state. |
-| `serveTasks({ executor, folder, token })` | The other side: `POST /v1/tasks` runs a task and answers with its result, `GET /v1/tasks/<plan>/<task>` tells whether it ran. It keeps a record per task, so a task sent again after a lost reply is not run twice. Listens on this computer only unless given a host and a token. |
+| `serveTasks({ executor, folder, token })` | The other side: `POST /v1/tasks` runs a task and answers with its result, `GET /v1/tasks/<plan>/<task>` tells whether it ran. It keeps a record per task attempt, so an attempt sent again after a lost reply is not run twice, and an attempt a restart cut off is refused (409) until the user checks it and a new attempt is sent. Listens on this computer only unless given a host and a token. |
 | `defineExecutor({ name, execute, inspect?, verify? })` | Your own: openUnity's VRoom executor reads the scene in `inspect` and `verify`. |
 
 ## Tools for agents

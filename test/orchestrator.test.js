@@ -220,3 +220,22 @@ test('the model planner plans complex work and corrects an invalid plan', async 
 	assert.match(planModel.requests[1].messages[0].content[0].text, /unknown task zzz/);
 	assert.deepEqual(ran, ['api@pc', 'app@claude']);
 });
+
+test('an inspected run that failed is not a success: the task runs again', async () => {
+	let calls = 0;
+	const exec = defineExecutor({
+		name: 'remote',
+		usesModel: false,
+		execute: async () => {
+			if (++calls === 1) throw new Error('reply lost');
+			return ok('second try');
+		},
+		inspect: async () => ({ done: true, result: { ok: false, summary: 'ran, tests failed', checks: [{ name: 'npm test', ok: false }] } }),
+	});
+	const o = createOrchestrator({ router: router(), executors: [exec] });
+	const plan = await o.handle('fix it');
+	const t = plan.tasks[0];
+	assert.equal(t.state, 'succeeded');
+	assert.equal(t.attempts.length, 2);
+	assert.equal(t.result.summary, 'second try');
+});

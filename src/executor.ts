@@ -184,9 +184,13 @@ export function agentExecutor(options: AgentExecutorOptions): Executor {
 
 // Remote execution: send the task, wait for the reply.
 
+const attemptOf = (context: ExecutionContext) => context.task.attempts.at(-1)?.n ?? 1;
+
 /** What goes over the wire: the task and its inputs, never the whole conversation. */
 export interface RemoteTaskRequest {
 	planId: string;
+	/** The attempt number: each attempt is its own record on the other side. */
+	attempt: number;
 	dataClass: Plan['dataClass'];
 	task: Task;
 	inputs: Record<string, TaskResult>;
@@ -223,7 +227,7 @@ export function remoteExecutor(options: RemoteExecutorOptions): Executor {
 		description: options.description ?? `Runs tasks on ${base}.`,
 		usesModel: options.ownModel === false,
 		async execute(context) {
-			const body: RemoteTaskRequest = { planId: context.plan.id, dataClass: context.plan.dataClass, task: context.task as Task, inputs: context.inputs };
+			const body: RemoteTaskRequest = { planId: context.plan.id, attempt: attemptOf(context), dataClass: context.plan.dataClass, task: context.task as Task, inputs: context.inputs };
 			const res = await doFetch(`${base}/v1/tasks`, { method: 'POST', headers, body: JSON.stringify(body), signal: context.signal });
 			if (!res.ok) throw await fail(res);
 			const reply = (await res.json()) as RemoteTaskReply;
@@ -232,13 +236,14 @@ export function remoteExecutor(options: RemoteExecutorOptions): Executor {
 			return reply.result;
 		},
 		async inspect(context) {
-			const res = await doFetch(`${base}/v1/tasks/${encodeURIComponent(context.plan.id)}/${encodeURIComponent(context.task.id)}`, {
+			const res = await doFetch(`${base}/v1/tasks/${encodeURIComponent(context.plan.id)}/${encodeURIComponent(context.task.id)}?attempt=${attemptOf(context)}`, {
 				headers,
 				signal: context.signal,
 			});
 			if (res.status === 404) return { done: false };
 			if (!res.ok) return {};
-			const record = (await res.json()) as { state: 'running' | 'done'; result?: TaskResult };
+			const record = (await res.json()) as { state: 'running' | 'interrupted' | 'done'; result?: TaskResult };
+			// Done means it ran; whether it succeeded is the result's to say.
 			return record.state === 'done' && record.result ? { done: true, result: record.result } : {};
 		},
 	});

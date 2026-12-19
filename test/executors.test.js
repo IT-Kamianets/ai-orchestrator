@@ -135,3 +135,31 @@ test('tasks.delegate runs a plan from inside an agent turn and reports it', asyn
 	assert.equal(out.isError, false);
 	assert.match(out.output, /\[x\] t1\. build the feature .*: did t1/);
 });
+
+test('after a restart of the task server an unfinished attempt is never run again blindly', async () => {
+	const folder = await mkdtemp(join(tmpdir(), 'remote-restart-'));
+	let runs = 0;
+	const exec = defineExecutor({ name: 'vroom', usesModel: false, execute: async () => (runs++, { ok: true, summary: 'placed' }) });
+	const { writeFile, mkdir } = await import('node:fs/promises');
+	const server = await serveTasks({ executor: exec, folder, port: 0 });
+	try {
+		const remote = remoteExecutor({ name: 'unity-pc', url: server.url });
+		const o = createOrchestrator({ router: createRouter(createRegistry()), executors: [remote] });
+		const plan = await o.start('put a sofa', { tasks: [{ id: 'sofa', title: 'Sofa', objective: 'a sofa' }] });
+		// The server ran attempt 1 before it restarted and left only a running record.
+		await mkdir(folder, { recursive: true });
+		await writeFile(join(folder, `${plan.id}__sofa__1.json`), JSON.stringify({ state: 'running', attempt: 1, updatedAt: new Date().toISOString() }));
+		const end = await o.run(plan.id);
+		assert.equal(end.tasks[0].state, 'blocked');
+		assert.match(end.tasks[0].note, /cannot be checked/);
+		assert.equal(runs, 0);
+		// The user checked the scene and retries: attempt 2 is a new record and runs.
+		await o.retry(plan.id, 'sofa');
+		const done = await o.run(plan.id);
+		assert.equal(done.tasks[0].state, 'succeeded');
+		assert.equal(runs, 1);
+	} finally {
+		await server.close();
+		await rm(folder, { recursive: true, force: true });
+	}
+});

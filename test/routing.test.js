@@ -146,3 +146,15 @@ test('a tool loop stays on one model and a session model pins it', async () => {
 	assert.ok(list.models.some((m) => m.id === 'auto'));
 	assert.ok(list.models.some((m) => m.id === 'pc2/b'));
 });
+
+test('a full key pins its endpoint; a model ID may move to another endpoint that serves it', () => {
+	const router = createRouter(
+		createRegistry([
+			{ id: 'pc', provider: fake('m') },
+			{ id: 'cloud', provider: fake('m'), device: { id: 'c', kind: 'cloud' } },
+		]),
+	);
+	assert.deepEqual(router.candidates({ pin: 'pc/m', dataClass: 'internal' }).map((m) => m.key), ['pc/m']);
+	assert.deepEqual(router.candidates({ pin: 'pc/m', exclude: ['pc/m'] }), [], 'a failed pinned key never moves to the cloud');
+	assert.deepEqual(router.candidates({ pin: 'm' }).map((m) => m.key), ['pc/m', 'cloud/m']);
+});

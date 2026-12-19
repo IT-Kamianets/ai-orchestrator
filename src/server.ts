@@ -38,6 +38,7 @@ export interface TaskServer {
 
 interface TaskRecord {
 	state: 'running' | 'done';
+	attempt: number;
 	result?: TaskResult;
 	usage?: Usage;
 	updatedAt: string;
@@ -51,18 +52,18 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 	if (!LOOPBACK.has(host) && !options.token) throw new Error('serveTasks: a token is required when listening beyond this computer');
 	const maxBody = options.maxBody ?? 1_000_000;
 	const running = new Map<string, Promise<RemoteTaskReply>>();
-	const file = (planId: string, taskId: string) => join(options.folder, `${safe(planId)}__${safe(taskId)}.json`);
+	const file = (planId: string, taskId: string, attempt: number) => join(options.folder, `${safe(planId)}__${safe(taskId)}__${attempt}.json`);
 
-	const read = async (planId: string, taskId: string): Promise<TaskRecord | undefined> => {
+	const read = async (planId: string, taskId: string, attempt: number): Promise<TaskRecord | undefined> => {
 		try {
-			return JSON.parse(await readFile(file(planId, taskId), 'utf8')) as TaskRecord;
+			return JSON.parse(await readFile(file(planId, taskId, attempt), 'utf8')) as TaskRecord;
 		} catch {
 			return undefined;
 		}
 	};
 	const write = async (planId: string, taskId: string, record: TaskRecord) => {
 		await mkdir(options.folder, { recursive: true });
-		const target = file(planId, taskId);
+		const target = file(planId, taskId, record.attempt);
 		await writeFile(`${target}.tmp`, JSON.stringify(record), 'utf8');
 		await rename(`${target}.tmp`, target);
 	};
@@ -101,9 +102,9 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 		});
 
 	const run = async (request: RemoteTaskRequest, signal: AbortSignal): Promise<RemoteTaskReply> => {
-		const { planId, task } = request;
+		const { planId, task, attempt } = request;
 		const usage: Usage = { inputTokens: 0, outputTokens: 0 };
-		await write(planId, task.id, { state: 'running', updatedAt: new Date().toISOString() });
+		await write(planId, task.id, { state: 'running', attempt, updatedAt: new Date().toISOString() });
 		const plan: Plan = {
 			id: planId,
 			prompt: '',
@@ -139,7 +140,7 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 			result = { ok: false, summary: `Failed on the remote host: ${error instanceof Error ? error.message : String(error)}` };
 		}
 		const reply: RemoteTaskReply = { result, usage };
-		await write(planId, task.id, { state: 'done', result, usage, updatedAt: new Date().toISOString() });
+		await write(planId, task.id, { state: 'done', attempt, result, usage, updatedAt: new Date().toISOString() });
 		return reply;
 	};
 
@@ -149,18 +150,26 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 			const url = new URL(req.url ?? '/', 'http://local');
 			const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
 			if (req.method === 'GET' && parts.length === 4 && parts[0] === 'v1' && parts[1] === 'tasks') {
-				const key = `${parts[2]}/${parts[3]}`;
-				const record = await read(parts[2]!, parts[3]!);
+				const attempt = Number(url.searchParams.get('attempt') ?? 1);
+				const key = `${parts[2]}/${parts[3]}/${attempt}`;
+				const record = await read(parts[2]!, parts[3]!, attempt);
 				if (!record) return send(res, 404, { error: 'not_found' });
-				return send(res, 200, running.has(key) ? { ...record, state: 'running' } : record);
+				// A running record with no run in this process was cut off by a restart: its effect is unknown.
+				if (record.state === 'running' && !running.has(key)) return send(res, 200, { ...record, state: 'interrupted' });
+				return send(res, 200, record);
 			}
 			if (req.method === 'POST' && url.pathname === '/v1/tasks') {
 				const request = (await body(req)) as RemoteTaskRequest;
 				if (!request?.planId || !request.task?.id || !request.task.objective) return send(res, 400, { error: 'bad_request' });
-				const key = `${request.planId}/${request.task.id}`;
-				const stored = await read(request.planId, request.task.id);
+				request.attempt = Number.isInteger(request.attempt) && request.attempt > 0 ? request.attempt : 1;
+				const key = `${request.planId}/${request.task.id}/${request.attempt}`;
+				const stored = await read(request.planId, request.task.id, request.attempt);
 				// A repeated send after a lost reply gets the stored reply, not a second run.
 				if (stored?.state === 'done' && stored.result) return send(res, 200, { result: stored.result, usage: stored.usage });
+				// Started before a restart and never finished: running it again could repeat its changes.
+				if (stored?.state === 'running' && !running.has(key)) {
+					return send(res, 409, { error: 'interrupted', message: 'This attempt was interrupted on this host and its effect is unknown. Check it, then send a new attempt.' });
+				}
 				let job = running.get(key);
 				if (!job) {
 					const controller = new AbortController();

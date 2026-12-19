@@ -262,14 +262,8 @@ export class Orchestrator {
 			const executor = this.#executors.get(task.executor ?? this.#default);
 			const placeholder: Attempt = { n: 0, executor: executor?.name ?? '', startedAt: now() };
 			const found: Inspection = executor?.inspect ? await executor.inspect(this.#context(plan, task, signal, placeholder)).catch(() => ({})) : {};
-			if (found.done === true) {
-				task.result = found.result ?? { ok: true, summary: 'Found done after an interruption.' };
-				this.#set(plan, task, 'succeeded');
-			} else if (found.done === false || task.idempotent) {
-				this.#set(plan, task, 'pending');
-			} else {
-				this.#set(plan, task, 'blocked', 'Interrupted and its effect cannot be checked. Check it, then retry the task.');
-			}
+			if (found.done === undefined && task.idempotent) found.done = false;
+			this.#applyInspection(plan, task, found, task.maxAttempts ?? this.limits.maxAttempts, 'Interrupted and its effect cannot be checked. Check it, then retry the task.');
 		}
 	}
 
@@ -421,21 +415,32 @@ export class Orchestrator {
 		if (thrown && executor.inspect) {
 			// The attempt's signal may have fired (a timeout): inspect gets its own.
 			const found: Inspection = await executor.inspect({ ...context, signal: AbortSignal.timeout(60_000) }).catch(() => ({}));
-			if (found.done === true) {
-				task.result = found.result ?? { ok: true, summary: 'The work was done although the reply was lost.' };
-				this.#set(plan, task, 'succeeded');
-				return;
-			}
-			if (found.done === undefined) {
-				this.#set(plan, task, 'blocked', `Failed with ${errorText(thrown)} and its effect cannot be checked. Check it, then retry the task.`);
-				return;
-			}
+			this.#applyInspection(plan, task, found, maxAttempts, `Failed with ${errorText(thrown)} and its effect cannot be checked. Check it, then retry the task.`);
+			return;
 		} else if (thrown && !task.idempotent) {
 			this.#set(plan, task, 'blocked', `Failed with ${errorText(thrown)} and its effect cannot be checked. Check it, then retry the task.`);
 			return;
 		}
 		if (task.attempts.length < maxAttempts) this.#set(plan, task, 'pending', `Attempt ${task.attempts.length} failed; trying again.`);
 		else this.#set(plan, task, 'failed', task.result?.summary ?? errorText(thrown));
+	}
+
+	/**
+	 * Acts on what inspect found. Done with a passing result: succeeded. Done with a failed result, or not
+	 * done: one more attempt if the limit allows. Unknown: blocked until the user checks it.
+	 */
+	#applyInspection(plan: Plan, task: Task, found: Inspection, maxAttempts: number, unknown: string) {
+		if (found.done === undefined) return this.#set(plan, task, 'blocked', unknown);
+		if (found.done && found.result) task.result = found.result;
+		const passed = found.done && (!found.result || (found.result.ok && !(found.result.checks ?? []).some((c) => !c.ok)));
+		if (passed) {
+			task.result ??= { ok: true, summary: 'The work was done although the reply was lost.' };
+			const last = task.attempts.at(-1);
+			if (last) last.outcome = 'succeeded';
+			return this.#set(plan, task, 'succeeded');
+		}
+		if (task.attempts.length < maxAttempts) return this.#set(plan, task, 'pending', found.done ? 'It ran and failed; trying again.' : 'It did not run; trying again.');
+		return this.#set(plan, task, 'failed', task.result?.summary ?? 'It did not finish.');
 	}
 
 	/** Asks the planner for replacements of failed tasks, within the replan limit. */

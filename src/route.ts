@@ -42,8 +42,10 @@ export class Router {
 
 		if (need.pin) {
 			const pin = need.pin;
-			// A pin keeps the model; another endpoint that serves the same model may still take it.
-			fit = fit.filter((m) => m.key === pin || m.id === pin || m.id === pin.slice(pin.indexOf('/') + 1));
+			// A full key (`<endpoint>/<model>`) pins that endpoint: the orchestrator chose it under the plan's data
+			// policy, so it never moves. A model ID alone may run on any endpoint that serves it.
+			const exact = this.registry.models().some((m) => m.key === pin);
+			fit = fit.filter((m) => (exact ? m.key === pin : m.id === pin));
 		}
 
 		// Phones take only the prompts they received, or work only a phone can do.
