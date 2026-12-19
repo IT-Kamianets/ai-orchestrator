@@ -72,6 +72,12 @@ const isFinal = (s: TaskState) => FINAL_STATES.includes(s);
 
 class Interrupted extends Error {}
 
+/** An attempt for events: its error text may quote the task, so events only say that there was one. */
+const eventAttempt = (attempt: Attempt): Attempt => {
+	const { error, ...rest } = attempt;
+	return error ? { ...rest, error: 'failed (see the plan)' } : { ...rest };
+};
+
 export class Orchestrator {
 	readonly router: Router;
 	readonly store: TaskStore;
@@ -212,7 +218,8 @@ export class Orchestrator {
 		task.updatedAt = now();
 		if (note) task.note = note;
 		else delete task.note;
-		this.#emit({ type: 'task', planId: plan.id, taskId: task.id, state, ...(note ? { note } : {}) });
+		// Notes may quote results or prompts: they stay in the plan, events carry only the state.
+		this.#emit({ type: 'task', planId: plan.id, taskId: task.id, state });
 	}
 
 	#context(plan: Plan, task: Task, signal: AbortSignal, attempt: Attempt, approve?: Approver, decision?: RoutingDecision): ExecutionContext {
@@ -382,7 +389,7 @@ export class Orchestrator {
 		task.attempts.push(attempt);
 		this.#set(plan, task, 'running');
 		await this.#save(plan);
-		this.#emit({ type: 'attempt', planId: plan.id, taskId: task.id, attempt: { ...attempt } });
+		this.#emit({ type: 'attempt', planId: plan.id, taskId: task.id, attempt: eventAttempt(attempt) });
 
 		const taskSignal = AbortSignal.any([signal, AbortSignal.timeout(this.limits.taskTimeoutMs)]);
 		const context = this.#context(plan, task, taskSignal, attempt, approve, decision);
@@ -416,7 +423,7 @@ export class Orchestrator {
 			await this.#afterFailure(plan, task, executor, context, thrown, maxAttempts);
 		}
 		await this.#save(plan);
-		this.#emit({ type: 'attempt', planId: plan.id, taskId: task.id, attempt: { ...attempt } });
+		this.#emit({ type: 'attempt', planId: plan.id, taskId: task.id, attempt: eventAttempt(attempt) });
 	}
 
 	/**

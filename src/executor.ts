@@ -114,11 +114,16 @@ const clip = (text: string, max = 600) => (text.length > max ? `${text.slice(0, 
 /** Tools that run commands or checks, by name: `shell.run`, `unity.test`, `scene.verify`. */
 export const CHECK_TOOL = /(^|\.)(run|exec|execute|command|test|tests|check|verify|build|lint)$|shell|terminal/;
 
-/** True when a command string runs the check as one of its commands (`npm test`, `cd api && npm test`). */
+/**
+ * True when a command runs the check so that the command's success means the check passed: the check
+ * itself, or a chain joined only by `&&` (`cd api && npm test`). `||`, `;`, pipes and new lines can hide a
+ * failure or skip the check, so such commands prove nothing.
+ */
 export function runsCheck(command: string, check: string): boolean {
 	const want = check.trim();
+	if (/\|\||;|\n|(?<!\|)\|(?!\|)|`|\$\(/.test(command.replace(/&&/g, ''))) return false;
 	return command
-		.split(/&&|\|\||;|\n|\|/)
+		.split('&&')
 		.map((part) => part.trim())
 		.some((part) => part === want || part.startsWith(`${want} `));
 }
@@ -166,6 +171,15 @@ export function agentExecutor(options: AgentExecutorOptions): Executor {
 		description: options.description ?? agent.description,
 		async execute(context) {
 			const routed = agent.provider.model === AUTO_MODEL;
+			// A fixed provider can only honor the decision when it is the chosen endpoint's provider; otherwise
+			// the task could reach an endpoint its data class does not allow.
+			if (!routed && context.decision && context.router && context.router.registry.provider(context.decision.endpoint) !== agent.provider) {
+				return {
+					ok: false,
+					summary: `Not run: the agent's own provider is not the chosen endpoint ${context.decision.endpoint}.`,
+					unresolved: ['Give the agent routedProvider, or register its provider as an endpoint.'],
+				};
+			}
 			const session = await agent.createSession({
 				title: `${context.plan.id} ${context.task.id}`,
 				...(routed && context.decision ? { model: context.decision.key } : {}),

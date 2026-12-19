@@ -107,7 +107,7 @@ attempt with its executor, model, endpoint, device, time, usage, outcome and err
 ## Limits
 
 `createOrchestrator({ limits })`: `maxTasks` 12, `maxConcurrent` 2, `maxAttempts` 2, `taskTimeoutMs` 15 minutes,
-`maxReplans` 1. Progress events (`onEvent`) carry IDs, states, decisions and attempts, never prompt text.
+`maxReplans` 1. Progress events (`onEvent`) carry IDs, states, decisions and attempts, never prompt, result or error text (that stays in the plan).
 
 ## Not yet
 

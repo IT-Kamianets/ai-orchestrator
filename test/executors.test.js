@@ -219,3 +219,19 @@ test('a change with no tool call behind it is not accepted', async () => {
 	assert.equal(plan.tasks[0].state, 'failed');
 	assert.match(plan.tasks[0].result.unresolved.join(' '), /No tool call shows any work/);
 });
+
+test('a compound command proves a check only as a plain && chain', () => {
+	assert.equal(runsCheck('cd api && npm test', 'npm test'), true);
+	for (const c of ['true || npm test', 'npm test || true', 'npm test; true', 'npm test | tee log', 'echo $(npm test)']) assert.equal(runsCheck(c, 'npm test'), false, c);
+});
+
+test('a fixed-provider agent never runs a task routed to another endpoint', async () => {
+	const own = scriptedProvider([textStep('should not run')], 'cloud-model');
+	const agent = createAgent({ name: 'fixed', provider: own });
+	const router = createRouter(createRegistry([{ id: 'pc', provider: scriptedProvider([], 'local') }]));
+	const o = createOrchestrator({ router, executors: [agentExecutor({ agent })], limits: { maxAttempts: 1 } });
+	const plan = await o.handle('secret restricted work', { dataClass: 'restricted' });
+	assert.equal(plan.tasks[0].state, 'failed');
+	assert.match(plan.tasks[0].result.summary, /not the chosen endpoint pc/);
+	assert.equal(own.requests.length, 0);
+});

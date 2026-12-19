@@ -281,3 +281,12 @@ test('after a replacement, the whole chain that waited on the failed task runs',
 	const by = Object.fromEntries(plan.tasks.map((t) => [t.id, t.state]));
 	assert.deepEqual([by.a, by['r1-x'], by.b, by.c], ['failed', 'succeeded', 'succeeded', 'succeeded']);
 });
+
+test('events carry no task text', async () => {
+	const events = [];
+	const exec = defineExecutor({ name: 'code', execute: async (c) => ({ ok: false, summary: c.plan.prompt, unresolved: [c.plan.prompt] }) });
+	const o = createOrchestrator({ router: router(), executors: [exec], onEvent: (e) => events.push(e), limits: { maxAttempts: 1 } });
+	await o.handle('the secret launch date is 2027-01-01');
+	assert.ok(events.length > 0);
+	assert.ok(!JSON.stringify(events).includes('secret'));
+});

@@ -192,6 +192,6 @@ export interface Plan {
 /** Progress events, for terminals, apps and logs. Prompt text stays out of them. */
 export type OrchestratorEvent =
 	| { type: 'plan'; planId: string; state: PlanState }
-	| { type: 'task'; planId: string; taskId: string; state: TaskState; note?: string }
+	| { type: 'task'; planId: string; taskId: string; state: TaskState }
 	| { type: 'attempt'; planId: string; taskId: string; attempt: Attempt }
 	| { type: 'route'; planId?: string; taskId?: string; decision: RoutingDecision };

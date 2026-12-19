@@ -88,19 +88,22 @@ export function routedProvider(options: RoutedProviderOptions): Provider {
 				const release = router.registry.acquire(decision.endpoint);
 				const provider = router.registry.provider(decision.endpoint);
 				let started = false;
+				let outcome: { ok: boolean; error?: string } = { ok: true };
 				try {
 					for await (const chunk of provider.chat({ ...request, model: decision.model })) {
 						started = true;
 						yield chunk;
 					}
-					release({ ok: true });
 					return;
 				} catch (error) {
-					release({ ok: false, error: error instanceof Error ? error.message : String(error) });
+					outcome = { ok: false, error: error instanceof Error ? error.message : String(error) };
 					// Half an answer cannot be taken back: only a call that failed before it answered moves on.
 					if (started || request.signal?.aborted) throw error;
 					lastError = error;
 					tried.push(decision.key);
+				} finally {
+					// Also when the consumer stops reading early: the slot never stays taken.
+					release(outcome);
 				}
 			}
 			throw lastError instanceof Error ? lastError : new Error(String(lastError));

@@ -158,3 +158,11 @@ test('a full key pins its endpoint; a model ID may move to another endpoint that
 	assert.deepEqual(router.candidates({ pin: 'pc/m', exclude: ['pc/m'] }), [], 'a failed pinned key never moves to the cloud');
 	assert.deepEqual(router.candidates({ pin: 'm' }).map((m) => m.key), ['pc/m', 'cloud/m']);
 });
+
+test('the endpoint slot is released when the reader stops early', async () => {
+	const registry = createRegistry([{ id: 'pc', provider: scriptedProvider([textStep('a long answer in several chunks')], 'm') }]);
+	const provider = routedProvider({ router: createRouter(registry) });
+	const now = new Date().toISOString();
+	for await (const _chunk of provider.chat({ system: '', tools: [], messages: [{ id: 'u1', role: 'user', createdAt: now, content: [{ type: 'text', text: 'hi' }] }] })) break;
+	assert.equal(registry.load('pc'), 0);
+});
