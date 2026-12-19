@@ -495,10 +495,11 @@ export class Orchestrator {
 		failed.note = `Replaced by ${ids.join(', ')}. ${failed.note ?? ''}`.trim();
 		// Tasks that waited on the failed one now wait on its replacements.
 		for (const t of plan.tasks) {
-			if (!t.dependsOn.includes(failed.id)) continue;
-			t.dependsOn = [...t.dependsOn.filter((d) => d !== failed.id), ...ends];
-			if (t.state === 'blocked') this.#set(plan, t, 'pending');
+			if (t.dependsOn.includes(failed.id)) t.dependsOn = [...t.dependsOn.filter((d) => d !== failed.id), ...ends];
 		}
+		// Every task blocked only by a dependency goes back to the queue; the loop blocks it again if a dependency
+		// is still bad. Tasks blocked by their own run keep waiting for the user.
+		for (const t of plan.tasks) if (t.state === 'blocked' && !t.attempts.length && t.note?.startsWith('Depends on ')) this.#set(plan, t, 'pending');
 		await this.#save(plan);
 		return true;
 	}

@@ -15,6 +15,8 @@ export {
 	taskPrompt,
 	parseReport,
 	checksFromEvents,
+	runsCheck,
+	CHECK_TOOL,
 	type Executor,
 	type ExecutionContext,
 	type Inspection,

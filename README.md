@@ -75,7 +75,8 @@ attempt with its executor, model, endpoint, device, time, usage, outcome and err
 - **Parallel work**: up to `maxConcurrent` tasks (default 2) at once. Tasks that share a lock (a file, a repository,
   a Unity scene) never run at the same time.
 - **Evidence**: a result with a failed check is a failure, whatever the model says. `agentExecutor` counts a
-  required check (`npm test`) only when a tool call in the run shows it.
+  required check (`npm test`) only when a command, test or verify tool ran exactly that command without an error,
+  and an action or a reported file change needs at least one tool call that did something.
 - **Retries**: an inspected run counts only when its result passed; a run that failed runs again within the limit. A clean failed result runs again (on another model when there is one) up to `maxAttempts` (default 2).
   A thrown error such as a timeout or a lost reply may have left changes: the executor's `inspect` reads the real
   state first; without it only an `idempotent` task runs again, the rest wait for `retry(planId, taskId)`.

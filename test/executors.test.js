@@ -14,6 +14,8 @@ import {
 	MemoryTaskStore,
 	orchestratorTools,
 	parseReport,
+	checksFromEvents,
+	runsCheck,
 	planTools,
 	remoteExecutor,
 	routedProvider,
@@ -194,4 +196,26 @@ test('a remote executor that throws leaves the effect unknown: no second run', a
 		await server.close();
 		await rm(folder, { recursive: true, force: true });
 	}
+});
+
+test('a check counts only when a check tool ran that command', () => {
+	assert.equal(runsCheck('cd api && npm test', 'npm test'), true);
+	assert.equal(runsCheck('npm test -- --watch=false', 'npm test'), true);
+	assert.equal(runsCheck('echo npm test', 'npm test'), false);
+	const events = [
+		{ type: 'tool_call', callId: 'w', tool: 'files.write', input: { path: 'README.md', content: 'npm test' } },
+		{ type: 'tool_result', callId: 'w', tool: 'files.write', output: 'written', isError: false },
+		{ type: 'tool_call', callId: 's', tool: 'shell.run', input: { command: 'npm run lint' } },
+		{ type: 'tool_result', callId: 's', tool: 'shell.run', output: 'ok', isError: false },
+	];
+	assert.deepEqual(checksFromEvents(['npm test', 'npm run lint'], events).map((c) => [c.name, c.ok]), [['npm test', false], ['npm run lint', true]]);
+});
+
+test('a change with no tool call behind it is not accepted', async () => {
+	const { router, agent } = setup([textStep(reportText({ ok: true, summary: 'Renamed the button.', changedFiles: ['src/app.ts'] }))]);
+	const o = createOrchestrator({ router, executors: [agentExecutor({ agent })], limits: { maxAttempts: 1 } });
+	const plan = await o.handle('rename the button to Save');
+	assert.equal(plan.classification.intent, 'action');
+	assert.equal(plan.tasks[0].state, 'failed');
+	assert.match(plan.tasks[0].result.unresolved.join(' '), /No tool call shows any work/);
 });

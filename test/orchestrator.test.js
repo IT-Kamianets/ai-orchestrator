@@ -266,3 +266,18 @@ test('one plan runs once even when run is called twice at the same moment', asyn
 	assert.match(results.find((r) => r.status === 'rejected').reason.message, /already running/);
 	assert.equal(runs, 1);
 });
+
+test('after a replacement, the whole chain that waited on the failed task runs', async () => {
+	const exec = defineExecutor({ name: 'code', execute: async (c) => (c.task.id === 'a' ? { ok: false, summary: 'no' } : ok()) });
+	const planner = { plan: async () => [], replan: async () => [{ id: 'x', title: 'X', objective: 'x' }] };
+	const o = createOrchestrator({ router: router(), executors: [exec], planner, limits: { maxAttempts: 1 } });
+	const plan = await o.handle('x', {
+		tasks: [
+			{ id: 'a', title: 'A', objective: 'a' },
+			{ id: 'b', title: 'B', objective: 'b', dependsOn: ['a'] },
+			{ id: 'c', title: 'C', objective: 'c', dependsOn: ['b'] },
+		],
+	});
+	const by = Object.fromEntries(plan.tasks.map((t) => [t.id, t.state]));
+	assert.deepEqual([by.a, by['r1-x'], by.b, by.c], ['failed', 'succeeded', 'succeeded', 'succeeded']);
+});

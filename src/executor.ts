@@ -111,16 +111,32 @@ export function parseReport(text: string): Partial<TaskResult> | undefined {
 
 const clip = (text: string, max = 600) => (text.length > max ? `${text.slice(0, max)}...` : text);
 
+/** Tools that run commands or checks, by name: `shell.run`, `unity.test`, `scene.verify`. */
+export const CHECK_TOOL = /(^|\.)(run|exec|execute|command|test|tests|check|verify|build|lint)$|shell|terminal/;
+
+/** True when a command string runs the check as one of its commands (`npm test`, `cd api && npm test`). */
+export function runsCheck(command: string, check: string): boolean {
+	const want = check.trim();
+	return command
+		.split(/&&|\|\||;|\n|\|/)
+		.map((part) => part.trim())
+		.some((part) => part === want || part.startsWith(`${want} `));
+}
+
 /**
- * Required checks count only when a tool call shows them: a check named `npm test` passes when a tool
- * call whose input contains `npm test` returned without an error.
+ * Required checks count only when a tool call shows them: a check named `npm test` passes when a check
+ * tool (a command runner, a test or verify tool) ran exactly that command and returned without an error.
+ * Text that only mentions the check, such as a file written with it, proves nothing.
  */
-export function checksFromEvents(required: string[], events: Event[]): Check[] {
-	const calls = new Map<string, string>();
+export function checksFromEvents(required: string[], events: Event[], isCheckTool: (tool: string) => boolean = (t) => CHECK_TOOL.test(t)): Check[] {
+	const calls = new Map<string, string[]>();
 	const checks: Check[] = [];
-	for (const e of events) if (e.type === 'tool_call') calls.set(e.callId, JSON.stringify(e.input));
+	for (const e of events) {
+		if (e.type !== 'tool_call' || !isCheckTool(e.tool)) continue;
+		calls.set(e.callId, Object.values(e.input ?? {}).filter((v): v is string => typeof v === 'string'));
+	}
 	for (const name of required) {
-		const results = events.filter((e) => e.type === 'tool_result' && (calls.get(e.callId) ?? '').includes(name));
+		const results = events.filter((e) => e.type === 'tool_result' && (calls.get(e.callId) ?? []).some((v) => runsCheck(v, name)));
 		const last = results.at(-1);
 		checks.push(
 			last && last.type === 'tool_result'
@@ -137,6 +153,8 @@ export interface AgentExecutorOptions {
 	description?: string;
 	/** Only checks a tool call shows count (default). False also accepts checks the model reports. */
 	strictChecks?: boolean;
+	/** Which tools can prove a check. Default: command, test, check and verify tools (`CHECK_TOOL`). */
+	isCheckTool?: (tool: string) => boolean;
 }
 
 /** Runs a task as a fresh session of an agent on this host, on the model the router chose. */
@@ -159,7 +177,7 @@ export function agentExecutor(options: AgentExecutorOptions): Executor {
 			const evidence = run.events
 				.filter((e) => e.type === 'tool_result')
 				.map((e) => (e.type === 'tool_result' ? `${e.tool}${e.isError ? ' (error)' : ''}: ${clip(e.output, 300)}` : ''));
-			const proven = checksFromEvents(context.task.checks ?? [], run.events);
+			const proven = checksFromEvents(context.task.checks ?? [], run.events, options.isCheckTool);
 			// Strict: only what a tool call shows. Otherwise a check the model reports fills a check no tool call shows.
 			const checks = strict
 				? proven
@@ -170,8 +188,12 @@ export function agentExecutor(options: AgentExecutorOptions): Executor {
 			const unresolved = [...(report?.unresolved ?? [])];
 			if (run.stopReason !== 'end') unresolved.push(`The agent stopped: ${run.stopReason}.`);
 			if (!report) unresolved.push('The agent sent no result report.');
+			// Work that changes things needs at least one tool call that did something, whatever the report says.
+			const worked = run.events.some((e) => e.type === 'tool_result' && !e.isError);
+			const changes = ['action', 'complex'].includes(context.plan.classification.intent) || !!report?.changedFiles?.length;
+			if (changes && !worked) unresolved.push('No tool call shows any work.');
 			return {
-				ok: run.stopReason === 'end' && !!report?.ok && checks.every((c) => c.ok),
+				ok: run.stopReason === 'end' && !!report?.ok && checks.every((c) => c.ok) && (!changes || worked),
 				summary: report?.summary || clip(run.text, 400),
 				...(report?.changedFiles?.length ? { changedFiles: report.changedFiles } : {}),
 				...(evidence.length ? { evidence } : {}),
