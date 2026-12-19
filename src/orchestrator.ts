@@ -270,11 +270,21 @@ export class Orchestrator {
 	/** Runs a plan until every task is final. Call it again after a restart to resume. */
 	async run(planId: string, options: RunOptions = {}): Promise<Plan> {
 		if (this.#running.has(planId)) throw new Error(`orchestrator: plan ${planId} is already running`);
-		const plan = await this.#load(planId);
-		if (plan.state !== 'running' && plan.state !== 'planning') return plan;
+		// Reserved before the first await, so a second run of the same plan cannot slip in while it loads.
 		const controller = new AbortController();
-		const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
 		this.#running.set(planId, controller);
+		const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+		let plan: Plan;
+		try {
+			plan = await this.#load(planId);
+		} catch (error) {
+			this.#running.delete(planId);
+			throw error;
+		}
+		if (plan.state !== 'running' && plan.state !== 'planning') {
+			this.#running.delete(planId);
+			return plan;
+		}
 		try {
 			await this.#recover(plan, signal);
 			await this.#save(plan);
@@ -385,6 +395,8 @@ export class Orchestrator {
 			if (result.checks?.some((c) => !c.ok)) result = { ...result, ok: false };
 		} catch (error) {
 			thrown = error;
+			// A verify that throws never confirmed the result: it is not a success.
+			if (result) result = { ...result, ok: false, unresolved: [...(result.unresolved ?? []), `Verification failed: ${errorText(error)}`] };
 		}
 		attempt.endedAt = now();
 		attempt.ms = Date.parse(attempt.endedAt) - Date.parse(attempt.startedAt);
@@ -393,7 +405,7 @@ export class Orchestrator {
 			attempt.outcome = 'cancelled';
 			if (result) task.result = result;
 			this.#set(plan, task, 'cancelled', 'Cancelled.');
-		} else if (result?.ok) {
+		} else if (result?.ok && !thrown) {
 			attempt.outcome = 'succeeded';
 			task.result = result;
 			this.#set(plan, task, 'succeeded');

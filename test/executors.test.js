@@ -163,3 +163,35 @@ test('after a restart of the task server an unfinished attempt is never run agai
 		await rm(folder, { recursive: true, force: true });
 	}
 });
+
+test('a remote executor that throws leaves the effect unknown: no second run', async () => {
+	const folder = await mkdtemp(join(tmpdir(), 'remote-throw-'));
+	let runs = 0;
+	const exec = defineExecutor({
+		name: 'vroom',
+		usesModel: false,
+		execute: async () => {
+			runs++;
+			throw new Error('editor crashed after placing');
+		},
+	});
+	const server = await serveTasks({ executor: exec, folder, port: 0 });
+	try {
+		const remote = remoteExecutor({ name: 'unity-pc', url: server.url });
+		const o = createOrchestrator({ router: createRouter(createRegistry()), executors: [remote] });
+		const plan = await o.handle('put a sofa', { tasks: [{ id: 'sofa', title: 'Sofa', objective: 'a sofa' }] });
+		assert.equal(plan.tasks[0].state, 'blocked');
+		assert.match(plan.tasks[0].attempts[0].error, /unknown_effect/);
+		assert.equal(runs, 1);
+		const again = await fetch(`${server.url}/v1/tasks`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ planId: plan.id, attempt: 1, dataClass: 'internal', task: plan.tasks[0], inputs: {} }),
+		});
+		assert.equal(again.status, 409);
+		assert.equal(runs, 1);
+	} finally {
+		await server.close();
+		await rm(folder, { recursive: true, force: true });
+	}
+});

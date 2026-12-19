@@ -37,7 +37,9 @@ export interface TaskServer {
 }
 
 interface TaskRecord {
-	state: 'running' | 'done';
+	/** unknown: the executor threw, so the attempt may have changed things; it is never replayed. */
+	state: 'running' | 'done' | 'unknown';
+	error?: string;
 	attempt: number;
 	result?: TaskResult;
 	usage?: Usage;
@@ -101,6 +103,8 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 			req.on('error', reject);
 		});
 
+	class UnknownEffect extends Error {}
+
 	const run = async (request: RemoteTaskRequest, signal: AbortSignal): Promise<RemoteTaskReply> => {
 		const { planId, task, attempt } = request;
 		const usage: Usage = { inputTokens: 0, outputTokens: 0 };
@@ -137,7 +141,10 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 			const extra = (await options.executor.verify?.(context, result)) ?? [];
 			if (extra.length) result = { ...result, checks: [...(result.checks ?? []), ...extra], ok: result.ok && extra.every((c) => c.ok) };
 		} catch (error) {
-			result = { ok: false, summary: `Failed on the remote host: ${error instanceof Error ? error.message : String(error)}` };
+			// A throw may come after a change: keep the effect unknown so nobody runs this attempt again blindly.
+			const message = error instanceof Error ? error.message : String(error);
+			await write(planId, task.id, { state: 'unknown', attempt, error: message, updatedAt: new Date().toISOString() });
+			throw new UnknownEffect(message);
 		}
 		const reply: RemoteTaskReply = { result, usage };
 		await write(planId, task.id, { state: 'done', attempt, result, usage, updatedAt: new Date().toISOString() });
@@ -166,7 +173,11 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 				const stored = await read(request.planId, request.task.id, request.attempt);
 				// A repeated send after a lost reply gets the stored reply, not a second run.
 				if (stored?.state === 'done' && stored.result) return send(res, 200, { result: stored.result, usage: stored.usage });
-				// Started before a restart and never finished: running it again could repeat its changes.
+				// Started before a restart and never finished, or failed with an unknown effect: running it again
+				// could repeat its changes.
+				if (stored?.state === 'unknown') {
+					return send(res, 409, { error: 'unknown_effect', message: `This attempt failed with an unknown effect: ${stored.error ?? ''}. Check it, then send a new attempt.` });
+				}
 				if (stored?.state === 'running' && !running.has(key)) {
 					return send(res, 409, { error: 'interrupted', message: 'This attempt was interrupted on this host and its effect is unknown. Check it, then send a new attempt.' });
 				}
@@ -176,7 +187,12 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 					job = run(request, controller.signal).finally(() => running.delete(key));
 					running.set(key, job);
 				}
-				return send(res, 200, await job);
+				try {
+					return send(res, 200, await job);
+				} catch (error) {
+					if (error instanceof UnknownEffect) return send(res, 502, { error: 'unknown_effect', message: error.message });
+					throw error;
+				}
 			}
 			send(res, 404, { error: 'not_found' });
 		} catch (error) {

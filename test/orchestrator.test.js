@@ -239,3 +239,30 @@ test('an inspected run that failed is not a success: the task runs again', async
 	assert.equal(t.attempts.length, 2);
 	assert.equal(t.result.summary, 'second try');
 });
+
+test('a verify that throws never lets a task pass', async () => {
+	const exec = defineExecutor({
+		name: 'unity',
+		usesModel: false,
+		execute: async () => ok('placed'),
+		verify: async () => {
+			throw new Error('scene read failed');
+		},
+	});
+	const o = createOrchestrator({ router: router(), executors: [exec] });
+	const plan = await o.handle('x', { tasks: [{ id: 'a', title: 'A', objective: 'a' }, { id: 'b', title: 'B', objective: 'b', dependsOn: ['a'] }] });
+	assert.deepEqual(plan.tasks.map((t) => t.state), ['blocked', 'blocked']);
+	assert.equal(plan.tasks[0].result.ok, false);
+	assert.match(plan.tasks[0].result.unresolved.join(' '), /Verification failed: scene read failed/);
+});
+
+test('one plan runs once even when run is called twice at the same moment', async () => {
+	let runs = 0;
+	const exec = defineExecutor({ name: 'code', execute: async () => (runs++, await sleep(10), ok()) });
+	const o = createOrchestrator({ router: router(), executors: [exec] });
+	const plan = await o.start('x', { tasks: [{ id: 'a', title: 'A', objective: 'a' }] });
+	const results = await Promise.allSettled([o.run(plan.id), o.run(plan.id)]);
+	assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+	assert.match(results.find((r) => r.status === 'rejected').reason.message, /already running/);
+	assert.equal(runs, 1);
+});
