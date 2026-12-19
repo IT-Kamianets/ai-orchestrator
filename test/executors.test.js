@@ -235,3 +235,14 @@ test('a fixed-provider agent never runs a task routed to another endpoint', asyn
 	assert.match(plan.tasks[0].result.summary, /not the chosen endpoint pc/);
 	assert.equal(own.requests.length, 0);
 });
+
+test('a model-using executor needs a router on the task server, and fixed providers get the chosen model', async () => {
+	const own = scriptedProvider([toolStep('shell.run', { command: 'npm test' }), textStep(reportText({ ok: true, summary: 'done' }))], 'small');
+	const agent = createAgent({ name: 'fixed', provider: own, tools: [shell] });
+	await assert.rejects(serveTasks({ executor: agentExecutor({ agent }), folder: tmpdir(), port: 0 }), /needs a router/);
+	const router = createRouter(createRegistry([{ id: 'pc', provider: own, models: [{ id: 'small', tier: 'small' }, { id: 'big', tier: 'large' }] }]));
+	const o = createOrchestrator({ router, executors: [agentExecutor({ agent })] });
+	const plan = await o.handle('x', { tasks: [{ id: 'a', title: 'A', objective: 'a', need: { tier: 'large' } }], approve: async () => ({ approved: true }) });
+	assert.equal(plan.tasks[0].state, 'succeeded');
+	assert.equal(own.requests[0].model, 'big');
+});

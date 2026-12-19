@@ -182,7 +182,8 @@ export function agentExecutor(options: AgentExecutorOptions): Executor {
 			}
 			const session = await agent.createSession({
 				title: `${context.plan.id} ${context.task.id}`,
-				...(routed && context.decision ? { model: context.decision.key } : {}),
+				// Routed: the full key pins the endpoint. Fixed: the chosen model on the agent's own endpoint.
+				...(context.decision ? { model: routed ? context.decision.key : context.decision.model } : {}),
 			});
 			const run = await agent.run(taskPrompt(context), { session, signal: context.signal, ...(context.approve ? { approve: context.approve } : {}) });
 			const done = run.events.at(-1);

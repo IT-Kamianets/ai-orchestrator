@@ -52,6 +52,8 @@ const safe = (s: string) => s.replace(/[^\w.-]/g, '_').slice(0, 100);
 export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer> {
 	const host = options.host ?? '127.0.0.1';
 	if (!LOOPBACK.has(host) && !options.token) throw new Error('serveTasks: a token is required when listening beyond this computer');
+	// Without a router a model-using executor would choose its model with no data policy.
+	if (options.executor.usesModel !== false && !options.router) throw new Error('serveTasks: an executor that uses a model needs a router');
 	const maxBody = options.maxBody ?? 1_000_000;
 	const running = new Map<string, Promise<RemoteTaskReply>>();
 	const file = (planId: string, taskId: string, attempt: number) => join(options.folder, `${safe(planId)}__${safe(taskId)}__${attempt}.json`);
