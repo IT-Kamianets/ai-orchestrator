@@ -334,3 +334,20 @@ test('two plans running at once never hold the same lock together', async () => 
 	assert.deepEqual(plans.map((p) => p.state), ['succeeded', 'succeeded', 'succeeded']);
 	assert.equal(most, 1, 'the repo lock is held by one plan at a time');
 });
+
+test('tasks scheduled together spread over equal endpoints', async () => {
+	const used = [];
+	const exec = defineExecutor({ name: 'code', execute: async (c) => (used.push(c.decision.endpoint), await sleep(20), ok()) });
+	const registry = createRegistry(['a', 'b'].map((id) => ({ id, provider: scriptedProvider([], 'qwen3:8b') })));
+	const o = createOrchestrator({ router: createRouter(registry), executors: [exec], limits: { maxConcurrent: 2 } });
+	const plan = await o.handle('two things', {
+		tasks: [
+			{ id: 'x', title: 'X', objective: 'x' },
+			{ id: 'y', title: 'Y', objective: 'y' },
+		],
+	});
+	assert.equal(plan.state, 'succeeded');
+	assert.deepEqual(used.sort(), ['a', 'b']);
+	assert.deepEqual(registry.status().map((s) => s.active), [0, 0]);
+	assert.equal(registry.load('a') + registry.load('b'), 0, 'reservations are released');
+});

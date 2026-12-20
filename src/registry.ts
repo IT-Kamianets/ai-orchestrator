@@ -46,6 +46,8 @@ interface EndpointRecord {
 	maxDataClass: DataClass;
 	available: boolean;
 	active: number;
+	/** Attempts routed here that are scheduled but have not taken a slot yet. */
+	reserved: number;
 	failures: number;
 	/** No new work before this time after repeated failures. */
 	coolUntil: number;
@@ -104,6 +106,7 @@ export class ModelRegistry {
 			maxDataClass: def.maxDataClass ?? (device.kind === 'cloud' ? 'internal' : 'restricted'),
 			available: true,
 			active: 0,
+			reserved: 0,
 			failures: 0,
 			coolUntil: 0,
 			served: 0,
@@ -166,7 +169,23 @@ export class ModelRegistry {
 	/** Load of an endpoint, 0 when idle, 1 or more when full. */
 	load(endpoint: string): number {
 		const r = this.#endpoints.get(endpoint);
-		return r ? r.active / r.maxConcurrent : Infinity;
+		return r ? (r.active + r.reserved) / r.maxConcurrent : Infinity;
+	}
+
+	/**
+	 * Counts work routed to an endpoint before its calls start, so tasks scheduled together spread over equal
+	 * endpoints. Call the returned function when the work ends.
+	 */
+	reserve(endpoint: string): () => void {
+		const r = this.#endpoints.get(endpoint);
+		if (!r) return () => {};
+		r.reserved++;
+		let done = false;
+		return () => {
+			if (done) return;
+			done = true;
+			r.reserved = Math.max(0, r.reserved - 1);
+		};
 	}
 
 	/** Latency and how many calls an endpoint served, for balancing. */

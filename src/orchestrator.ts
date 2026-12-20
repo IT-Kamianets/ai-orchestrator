@@ -426,50 +426,56 @@ export class Orchestrator {
 			}
 			this.#emit({ type: 'route', planId: plan.id, taskId: task.id, decision });
 		}
-		const attempt: Attempt = {
-			n: task.attempts.length + 1,
-			executor: executor.name,
-			startedAt: now(),
-			...(decision ? { model: decision.model, endpoint: decision.endpoint, device: decision.device } : {}),
-		};
-		task.attempts.push(attempt);
-		this.#set(plan, task, 'running');
-		await this.#save(plan);
-		this.#emit({ type: 'attempt', planId: plan.id, taskId: task.id, attempt: eventAttempt(attempt) });
-
-		const taskSignal = AbortSignal.any([signal, AbortSignal.timeout(this.limits.taskTimeoutMs)]);
-		const context = this.#context(plan, task, taskSignal, attempt, approve, decision);
-		let result: TaskResult | undefined;
-		let thrown: unknown;
+		// Counted on its endpoint from now on, so the next task scheduled in this pass goes elsewhere.
+		const unreserve = decision ? this.router.registry.reserve(decision.endpoint) : () => {};
 		try {
-			result = await executor.execute(context);
-			const extra = (await executor.verify?.(context, result)) ?? [];
-			if (extra.length) result = { ...result, checks: [...(result.checks ?? []), ...extra] };
-			if (result.checks?.some((c) => !c.ok)) result = { ...result, ok: false };
-		} catch (error) {
-			thrown = error;
-			// A verify that throws never confirmed the result: it is not a success.
-			if (result) result = { ...result, ok: false, unresolved: [...(result.unresolved ?? []), `Verification failed: ${errorText(error)}`] };
-		}
-		attempt.endedAt = now();
-		attempt.ms = Date.parse(attempt.endedAt) - Date.parse(attempt.startedAt);
+			const attempt: Attempt = {
+				n: task.attempts.length + 1,
+				executor: executor.name,
+				startedAt: now(),
+				...(decision ? { model: decision.model, endpoint: decision.endpoint, device: decision.device } : {}),
+			};
+			task.attempts.push(attempt);
+			this.#set(plan, task, 'running');
+			await this.#save(plan);
+			this.#emit({ type: 'attempt', planId: plan.id, taskId: task.id, attempt: eventAttempt(attempt) });
 
-		if (signal.aborted) {
-			attempt.outcome = 'cancelled';
-			if (result) task.result = result;
-			this.#set(plan, task, 'cancelled', 'Cancelled.');
-		} else if (result?.ok && !thrown) {
-			attempt.outcome = 'succeeded';
-			task.result = result;
-			this.#set(plan, task, 'succeeded');
-		} else {
-			attempt.outcome = 'failed';
-			attempt.error = thrown ? errorText(thrown) : (result?.unresolved?.[0] ?? result?.summary ?? 'failed');
-			if (result) task.result = result;
-			await this.#afterFailure(plan, task, executor, context, thrown, maxAttempts);
+			const taskSignal = AbortSignal.any([signal, AbortSignal.timeout(this.limits.taskTimeoutMs)]);
+			const context = this.#context(plan, task, taskSignal, attempt, approve, decision);
+			let result: TaskResult | undefined;
+			let thrown: unknown;
+			try {
+				result = await executor.execute(context);
+				const extra = (await executor.verify?.(context, result)) ?? [];
+				if (extra.length) result = { ...result, checks: [...(result.checks ?? []), ...extra] };
+				if (result.checks?.some((c) => !c.ok)) result = { ...result, ok: false };
+			} catch (error) {
+				thrown = error;
+				// A verify that throws never confirmed the result: it is not a success.
+				if (result) result = { ...result, ok: false, unresolved: [...(result.unresolved ?? []), `Verification failed: ${errorText(error)}`] };
+			}
+			attempt.endedAt = now();
+			attempt.ms = Date.parse(attempt.endedAt) - Date.parse(attempt.startedAt);
+
+			if (signal.aborted) {
+				attempt.outcome = 'cancelled';
+				if (result) task.result = result;
+				this.#set(plan, task, 'cancelled', 'Cancelled.');
+			} else if (result?.ok && !thrown) {
+				attempt.outcome = 'succeeded';
+				task.result = result;
+				this.#set(plan, task, 'succeeded');
+			} else {
+				attempt.outcome = 'failed';
+				attempt.error = thrown ? errorText(thrown) : (result?.unresolved?.[0] ?? result?.summary ?? 'failed');
+				if (result) task.result = result;
+				await this.#afterFailure(plan, task, executor, context, thrown, maxAttempts);
+			}
+			await this.#save(plan);
+			this.#emit({ type: 'attempt', planId: plan.id, taskId: task.id, attempt: eventAttempt(attempt) });
+		} finally {
+			unreserve();
 		}
-		await this.#save(plan);
-		this.#emit({ type: 'attempt', planId: plan.id, taskId: task.id, attempt: eventAttempt(attempt) });
 	}
 
 	/**
