@@ -36,6 +36,9 @@ server and the agent tools work and are tested with scripted providers. Not yet 
 ## Stack and commands
 
 - Node.js 24 LTS, TypeScript 7, ESM only, no runtime dependency besides `@wawjs/ai-core`.
+- Exact versions only (owner decision 2026-12-20): `"@wawjs/ai-core": "0.4.3"`, never `^`, `~` or `||`; `.npmrc` has
+  `save-exact=true`. Raise ai-core in a pull request once npm serves the new version, in the same release as the
+  constructors, so one copy of ai-core is installed.
 - `npm test` builds `src/` to `dist/` and runs `node --test` on `test/**/*.test.js`. Tests import from `dist/` and use
   `scriptedProvider` from `@wawjs/ai-core/testing`.
 - Released from pull requests with Changesets, like ai-core: see `CONTRIBUTING.md`. Agents never publish, tag or
