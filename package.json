@@ -1,6 +1,6 @@
 {
   "name": "@wawjs/ai-orchestrator",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Shared orchestration for AI ITKP agents: model registry, load balancing, request routing, local task plans, delegation and verified results.",
   "license": "MIT",
   "type": "module",

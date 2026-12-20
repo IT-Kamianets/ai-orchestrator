@@ -1,5 +1,11 @@
 # @wawjs/ai-orchestrator
 
+## 0.1.1
+
+### Patch Changes
+
+- [#3](https://github.com/IT-Kamianets/ai-orchestrator/pull/3) [`3e787ff`](https://github.com/IT-Kamianets/ai-orchestrator/commit/3e787ff5c465c40f88d41ea8dcb01ab6574abbb5) Thanks [@CrackerakiUA](https://github.com/CrackerakiUA)! - Uses `@wawjs/ai-core` 0.5.0, so an agent installs one copy of ai-core and tools get the turn's approver (`context.approve`).
+
 ## 0.1.0
 
 ### Minor Changes
