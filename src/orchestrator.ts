@@ -86,6 +86,9 @@ export class Orchestrator {
 	readonly #default: string;
 	readonly #options: OrchestratorOptions;
 	readonly #running = new Map<string, AbortController>();
+	/** Locks held by running tasks of every plan, so two plans never hold the same lock at once. */
+	readonly #held = new Set<string>();
+	#released: (() => void)[] = [];
 
 	constructor(options: OrchestratorOptions) {
 		if (!options.executors?.length) throw new Error('orchestrator: at least one executor is required');
@@ -132,31 +135,39 @@ export class Orchestrator {
 			updatedAt: at,
 			...(options.meta ? { meta: options.meta } : {}),
 		};
-		let specs = options.tasks;
-		if (!specs && classification.intent === 'complex' && this.#options.planner) {
+		await this.#plan(plan, options.tasks, options.signal);
+		return plan;
+	}
+
+	/**
+	 * Fills the tasks of a plan in the planning state: the given tasks, the planner's for complex requests, or one
+	 * task for the whole request. Called by start, and by run for a plan a restart left in planning.
+	 */
+	async #plan(plan: Plan, given?: TaskSpec[], signal?: AbortSignal) {
+		let specs = given;
+		if (!specs && plan.classification.intent === 'complex' && this.#options.planner) {
 			await this.#save(plan);
 			try {
 				specs = await this.#options.planner.plan({
-					prompt,
-					classification,
-					dataClass,
-					...(options.origin ? { origin: options.origin } : {}),
+					prompt: plan.prompt,
+					classification: plan.classification,
+					dataClass: plan.dataClass,
+					...(plan.origin ? { origin: plan.origin } : {}),
 					executors: [...this.#executors.values()].map((e) => ({ name: e.name, ...(e.description ? { description: e.description } : {}) })),
 					maxTasks: this.limits.maxTasks,
-					...(options.signal ? { signal: options.signal } : {}),
+					...(signal ? { signal } : {}),
 				});
 			} catch {
 				specs = undefined; // fall back to one task rather than failing the request
 			}
 		}
-		specs ??= [{ id: 't1', title: prompt.split('\n')[0]!.slice(0, 80), objective: prompt, need: { tier: classification.tier } }];
+		specs ??= [{ id: 't1', title: plan.prompt.split('\n')[0]!.slice(0, 80), objective: plan.prompt, need: { tier: plan.classification.tier } }];
 		const errors = validatePlan(specs, { executors: [...this.#executors.keys()], maxTasks: this.limits.maxTasks });
 		if (errors.length) throw new Error(`orchestrator: invalid plan: ${errors.join(' ')}`);
 		plan.tasks = specs.map((s) => this.#task(s));
 		plan.state = 'running';
 		await this.#save(plan);
 		this.#emit({ type: 'plan', planId: plan.id, state: plan.state });
-		return plan;
 	}
 
 	/** Starts a request and runs it to the end. */
@@ -293,6 +304,11 @@ export class Orchestrator {
 			return plan;
 		}
 		try {
+			// A restart during planning left no tasks: plan again from the stored request.
+			if (plan.state === 'planning' || !plan.tasks.length) {
+				plan.state = 'planning';
+				await this.#plan(plan, undefined, signal);
+			}
 			await this.#recover(plan, signal);
 			await this.#save(plan);
 			await this.#loop(plan, signal, options.approve);
@@ -307,6 +323,7 @@ export class Orchestrator {
 
 	#planState(plan: Plan): PlanState {
 		const states = plan.tasks.map((t) => t.state);
+		if (!states.length) return 'blocked'; // a plan with no work never reports success
 		if (states.every((s) => s === 'succeeded')) return 'succeeded';
 		if (states.includes('cancelled')) return 'cancelled';
 		if (states.includes('failed')) return 'failed';
@@ -316,7 +333,7 @@ export class Orchestrator {
 
 	async #loop(plan: Plan, signal: AbortSignal, approve?: Approver) {
 		const active = new Map<string, Promise<void>>();
-		const held = new Set<string>();
+		const held = this.#held;
 		for (;;) {
 			if (signal.aborted) {
 				await Promise.allSettled(active.values());
@@ -343,15 +360,44 @@ export class Orchestrator {
 				const job = this.#attempt(plan, task, signal, approve).finally(() => {
 					for (const l of task.locks ?? []) held.delete(l);
 					active.delete(task.id);
+					this.#release();
 				});
 				active.set(task.id, job);
 			}
-			if (!active.size) {
+			// Tasks that could run but wait for a lock another plan holds.
+			const waiting = plan.tasks.some(
+				(t) =>
+					t.state === 'pending' &&
+					!active.has(t.id) &&
+					t.dependsOn.every((d) => plan.tasks.find((x) => x.id === d)?.state === 'succeeded') &&
+					(t.locks ?? []).some((l) => held.has(l)),
+			);
+			if (!active.size && !waiting) {
 				if (await this.#replan(plan, signal)) continue;
 				return;
 			}
-			await Promise.race(active.values());
+			await Promise.race([...active.values(), ...(waiting ? [this.#nextRelease(signal)] : [])]);
 		}
+	}
+
+	/** Wakes plans waiting for a lock. */
+	#release() {
+		const waiters = this.#released;
+		this.#released = [];
+		for (const wake of waiters) wake();
+	}
+
+	/** Resolves when any task releases its locks, or when the signal aborts. */
+	#nextRelease(signal: AbortSignal): Promise<void> {
+		return new Promise((resolve) => {
+			if (signal.aborted) return resolve();
+			const done = () => {
+				signal.removeEventListener('abort', done);
+				resolve();
+			};
+			this.#released.push(done);
+			signal.addEventListener('abort', done, { once: true });
+		});
 	}
 
 	async #attempt(plan: Plan, task: Task, signal: AbortSignal, approve?: Approver): Promise<void> {

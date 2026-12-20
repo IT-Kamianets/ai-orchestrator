@@ -290,3 +290,47 @@ test('events carry no task text', async () => {
 	assert.ok(events.length > 0);
 	assert.ok(!JSON.stringify(events).includes('secret'));
 });
+
+test('a plan a restart left in planning is planned again, never reported done without work', async () => {
+	const folder = await tmp();
+	try {
+		const store = new FileTaskStore(folder);
+		const ran = [];
+		const exec = defineExecutor({ name: 'code', execute: async (c) => (ran.push(c.task.id), ok()) });
+		// The planner never answers: the process stops while it is planning.
+		const stuck = { plan: () => new Promise(() => {}) };
+		const first = createOrchestrator({ router: router(), executors: [exec], store, planner: stuck });
+		void first.start('build the api, then the app, and wire them together');
+		await sleep(30);
+		const [left] = await first.unfinished();
+		assert.equal(left.state, 'planning');
+		assert.equal(left.tasks.length, 0);
+
+		const planner = { plan: async () => [{ id: 'p1', title: 'Plan step', objective: 'do it' }] };
+		const after = await createOrchestrator({ router: router(), executors: [exec], store: new FileTaskStore(folder), planner }).run(left.id);
+		assert.equal(after.state, 'succeeded');
+		assert.deepEqual(ran, ['p1'], 'the work ran after planning resumed');
+	} finally {
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test('two plans running at once never hold the same lock together', async () => {
+	let inside = 0;
+	let most = 0;
+	const exec = defineExecutor({
+		name: 'code',
+		execute: async () => {
+			inside++;
+			most = Math.max(most, inside);
+			await sleep(20);
+			inside--;
+			return ok();
+		},
+	});
+	const o = createOrchestrator({ router: router('pc1', 'pc2'), executors: [exec], limits: { maxConcurrent: 4 } });
+	const tasks = [{ id: 't1', title: 'Edit', objective: 'edit', locks: ['repo'] }];
+	const plans = await Promise.all([o.handle('edit one', { tasks }), o.handle('edit two', { tasks }), o.handle('edit three', { tasks })]);
+	assert.deepEqual(plans.map((p) => p.state), ['succeeded', 'succeeded', 'succeeded']);
+	assert.equal(most, 1, 'the repo lock is held by one plan at a time');
+});
