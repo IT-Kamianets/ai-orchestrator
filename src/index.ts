@@ -30,6 +30,7 @@ export {
 	modelPlanner,
 	parsePlan,
 	validatePlan,
+	findCycle,
 	TASK_SPEC_SCHEMA,
 	type Planner,
 	type PlannerInput,

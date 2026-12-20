@@ -351,3 +351,33 @@ test('tasks scheduled together spread over equal endpoints', async () => {
 	assert.deepEqual(registry.status().map((s) => s.active), [0, 0]);
 	assert.equal(registry.load('a') + registry.load('b'), 0, 'reservations are released');
 });
+
+test('the model planner lets a replacement build on finished tasks', async () => {
+	const planModel = scriptedProvider([textStep('{"tasks": [{"id": "fix", "title": "Fix", "objective": "use the schema another way", "dependsOn": ["schema"]}]}')], 'claude-opus-5-5');
+	const r = createRouter(createRegistry([{ id: 'claude', provider: planModel, device: { id: 'cloud', kind: 'cloud' } }]));
+	const done = { id: 'schema', title: 'Schema', objective: 'schema', state: 'succeeded', dependsOn: [], attempts: [], result: { ok: true, summary: 'made' } };
+	const failed = { id: 'api', title: 'API', objective: 'api', state: 'failed', dependsOn: ['schema'], attempts: [] };
+	const specs = await modelPlanner({ router: r }).replan({
+		prompt: 'x',
+		classification: { intent: 'complex', confidence: 1, tier: 'large', reason: '' },
+		dataClass: 'internal',
+		executors: [{ name: 'code' }],
+		maxTasks: 4,
+		failed,
+		done: [done],
+	});
+	assert.deepEqual(specs.map((s) => [s.id, s.dependsOn]), [['fix', ['schema']]]);
+});
+
+test('a replacement that would make a cycle is rejected and the plan is left as it was', async () => {
+	const exec = defineExecutor({ name: 'code', execute: async (c) => (c.task.id === 'a' ? { ok: false, summary: 'no way' } : ok()) });
+	// b waits on a; the replacement for a waits on b: rewired, b would wait on the replacement.
+	const planner = { plan: async () => [], replan: async () => [{ id: 'x', title: 'X', objective: 'x', dependsOn: ['b'] }] };
+	const o = createOrchestrator({ router: router(), executors: [exec], planner, limits: { maxAttempts: 1 } });
+	const plan = await o.handle('x', { tasks: [{ id: 'a', title: 'A', objective: 'a' }, { id: 'b', title: 'B', objective: 'b', dependsOn: ['a'] }] });
+	const by = Object.fromEntries(plan.tasks.map((t) => [t.id, t]));
+	assert.equal(plan.tasks.length, 2, 'no replacement was added');
+	assert.deepEqual(by.b.dependsOn, ['a']);
+	assert.equal(by.b.state, 'blocked');
+	assert.equal(plan.state, 'failed');
+});

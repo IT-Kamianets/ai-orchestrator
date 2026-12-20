@@ -6,7 +6,7 @@
  */
 import { newId, type Approver } from '@wawjs/ai-core';
 import type { ExecutionContext, Executor, Inspection } from './executor.js';
-import { validatePlan, type Planner } from './planner.js';
+import { findCycle, validatePlan, type Planner } from './planner.js';
 import { classify, RoutingError, type Classifier, type Router } from './route.js';
 import { MemoryTaskStore, type TaskStore } from './store.js';
 import {
@@ -552,12 +552,17 @@ export class Orchestrator {
 		}
 		const ids = specs.map((s) => s.id);
 		const ends = ids.filter((id) => !specs.some((s) => s.dependsOn?.includes(id)));
+		// Tasks that waited on the failed one will wait on its replacements. Check the whole graph first: a
+		// replacement that depends on one of those tasks would make a cycle nothing can run.
+		const rewired = (t: { dependsOn: string[] }) => (t.dependsOn.includes(failed.id) ? [...t.dependsOn.filter((d) => d !== failed.id), ...ends] : t.dependsOn);
+		const graph = [...plan.tasks.map((t) => ({ id: t.id, dependsOn: rewired(t) })), ...specs.map((s) => ({ id: s.id, dependsOn: s.dependsOn ?? [] }))];
+		if (findCycle(graph).length) {
+			await this.#save(plan);
+			return false;
+		}
 		plan.tasks.push(...specs.map((s) => this.#task(s)));
 		failed.note = `Replaced by ${ids.join(', ')}. ${failed.note ?? ''}`.trim();
-		// Tasks that waited on the failed one now wait on its replacements.
-		for (const t of plan.tasks) {
-			if (t.dependsOn.includes(failed.id)) t.dependsOn = [...t.dependsOn.filter((d) => d !== failed.id), ...ends];
-		}
+		for (const t of plan.tasks) t.dependsOn = rewired(t);
 		// Every task blocked only by a dependency goes back to the queue; the loop blocks it again if a dependency
 		// is still bad. Tasks blocked by their own run keep waiting for the user.
 		for (const t of plan.tasks) if (t.state === 'blocked' && !t.attempts.length && t.note?.startsWith('Depends on ')) this.#set(plan, t, 'pending');

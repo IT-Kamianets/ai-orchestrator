@@ -69,8 +69,15 @@ export function validatePlan(specs: TaskSpec[], options: { executors: string[]; 
 		if (s.executor && !options.executors.includes(s.executor)) errors.push(`Task ${s.id} names an unknown executor ${s.executor}.`);
 	}
 	for (const s of specs) for (const d of s.dependsOn ?? []) if (!ids.has(d)) errors.push(`Task ${s.id} depends on unknown task ${d}.`);
-	// Cycle check: repeatedly take tasks whose dependencies are all taken.
-	const deps = new Map(specs.map((s) => [s.id, new Set((s.dependsOn ?? []).filter((d) => specs.some((x) => x.id === d)))]));
+	const cycle = findCycle(specs.map((s) => ({ id: s.id, dependsOn: s.dependsOn ?? [] })));
+	if (cycle.length) errors.push(`The plan has a dependency cycle among: ${cycle.join(', ')}.`);
+	return errors;
+}
+
+/** The ids caught in a dependency cycle, or none. Dependencies outside the list are taken as met. */
+export function findCycle(tasks: { id: string; dependsOn: string[] }[]): string[] {
+	// Repeatedly take tasks whose dependencies are all taken.
+	const deps = new Map(tasks.map((t) => [t.id, new Set(t.dependsOn.filter((d) => tasks.some((x) => x.id === d)))]));
 	let progress = true;
 	while (progress && deps.size) {
 		progress = false;
@@ -81,8 +88,7 @@ export function validatePlan(specs: TaskSpec[], options: { executors: string[]; 
 			}
 		}
 	}
-	if (deps.size) errors.push(`The plan has a dependency cycle among: ${[...deps.keys()].join(', ')}.`);
-	return errors;
+	return [...deps.keys()];
 }
 
 /** Reads `{ tasks: [...] }` from a model answer and turns it into task specs. */
@@ -134,7 +140,7 @@ export interface ModelPlannerOptions {
 
 /** Asks a strong model for a plan, feeding validation errors back once before giving up. */
 export function modelPlanner(options: ModelPlannerOptions): Planner {
-	const ask = async (input: PlannerInput, request: string): Promise<TaskSpec[]> => {
+	const ask = async (input: PlannerInput, request: string, existing?: string[]): Promise<TaskSpec[]> => {
 		const decision = options.router.select({
 			capabilities: ['chat'],
 			tier: options.tier ?? 'large',
@@ -167,7 +173,7 @@ export function modelPlanner(options: ModelPlannerOptions): Planner {
 			}
 			const parsed = parsePlan(text);
 			const errors = parsed.specs
-				? validatePlan(parsed.specs, { executors: input.executors.map((e) => e.name), maxTasks: input.maxTasks })
+				? validatePlan(parsed.specs, { executors: input.executors.map((e) => e.name), maxTasks: input.maxTasks, ...(existing ? { existing } : {}) })
 				: parsed.errors;
 			if (parsed.specs && !errors.length) return parsed.specs;
 			lastErrors = errors;
@@ -177,6 +183,7 @@ export function modelPlanner(options: ModelPlannerOptions): Planner {
 	};
 	return {
 		plan: (input) => ask(input, input.prompt),
+		// A replacement may build on the tasks that are done.
 		replan: (input) =>
 			ask(
 				input,
@@ -190,8 +197,9 @@ export function modelPlanner(options: ModelPlannerOptions): Planner {
 					`Why: ${input.failed.note ?? input.failed.result?.summary ?? 'unknown'}`,
 					...(input.failed.result?.unresolved ?? []).map((u) => `- ${u}`),
 					'',
-					'Plan only the replacement tasks for the failed one, with new ids. Answer {"tasks": []} if it cannot be done another way.',
+					'Plan only the replacement tasks for the failed one, with new ids. They may depend on the tasks done so far. Answer {"tasks": []} if it cannot be done another way.',
 				].join('\n'),
+				input.done.map((t) => t.id),
 			).catch(() => []),
 	};
 }
