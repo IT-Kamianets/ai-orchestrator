@@ -480,6 +480,8 @@ export class Orchestrator {
 		if (thrown && executor.inspect) {
 			// The attempt's signal may have fired (a timeout): inspect gets its own.
 			const found: Inspection = await executor.inspect({ ...context, signal: AbortSignal.timeout(60_000) }).catch(() => ({}));
+			// Inspect could not tell: an idempotent task may still run again, as after a restart.
+			if (found.done === undefined && task.idempotent) found.done = false;
 			this.#applyInspection(plan, task, found, maxAttempts, `Failed with ${errorText(thrown)} and its effect cannot be checked. Check it, then retry the task.`);
 			return;
 		} else if (thrown && !task.idempotent) {

@@ -246,3 +246,47 @@ test('a model-using executor needs a router on the task server, and fixed provid
 	assert.equal(plan.tasks[0].state, 'succeeded');
 	assert.equal(own.requests[0].model, 'big');
 });
+
+test('a remote task with ownModel false runs the model the coordinator chose, or is refused', async () => {
+	const folder = await mkdtemp(join(tmpdir(), 'remote-pin-'));
+	const seen = [];
+	const exec = defineExecutor({ name: 'work', execute: async (c) => (seen.push(c.decision.key), { ok: true, summary: 'done' }) });
+	const models = (...ids) => createRegistry(ids.map((id) => ({ id, provider: scriptedProvider([], 'qwen3:8b') })));
+	// The server prefers its own pc, the coordinator chose the server model.
+	const server = await serveTasks({ executor: exec, folder, port: 0, router: createRouter(models('pc', 'srv'), { prefer: ['pc'] }) });
+	try {
+		const remote = remoteExecutor({ name: 'office', url: server.url, ownModel: false });
+		const o = createOrchestrator({ router: createRouter(models('srv')), executors: [remote] });
+		const plan = await o.handle('do it', { tasks: [{ id: 't', title: 'T', objective: 'do it' }] });
+		assert.equal(plan.state, 'succeeded');
+		assert.deepEqual(seen, ['srv/qwen3:8b']);
+		assert.equal(plan.tasks[0].attempts[0].endpoint, 'srv');
+
+		// A model the other side does not have is refused before anything runs or is recorded.
+		const other = createOrchestrator({ router: createRouter(models('cloud')), executors: [remote] });
+		const refused = await other.handle('do it', { tasks: [{ id: 't', title: 'T', objective: 'do it', maxAttempts: 1 }] });
+		assert.notEqual(refused.state, 'succeeded');
+		assert.deepEqual(seen, ['srv/qwen3:8b'], 'nothing ran on another model');
+	} finally {
+		await server.close();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test('an idempotent task whose inspect cannot tell runs again', async () => {
+	let runs = 0;
+	const exec = defineExecutor({
+		name: 'sync',
+		usesModel: false,
+		execute: async () => {
+			runs++;
+			if (runs === 1) throw new Error('connection lost');
+			return { ok: true, summary: 'synced' };
+		},
+		inspect: async () => ({}),
+	});
+	const o = createOrchestrator({ router: createRouter(createRegistry()), executors: [exec] });
+	const plan = await o.handle('sync', { tasks: [{ id: 's', title: 'S', objective: 'sync', idempotent: true }] });
+	assert.equal(plan.state, 'succeeded');
+	assert.equal(runs, 2);
+});

@@ -7,7 +7,7 @@ import type { Agent, Approver } from '@wawjs/ai-core';
 import type { Event } from '@wawjs/ai-core';
 import { AUTO_MODEL } from './provider.js';
 import type { Router } from './route.js';
-import type { Check, Plan, RoutingDecision, Task, TaskResult, Usage } from './types.js';
+import type { Check, Plan, RoutingDecision, Task, TaskResult, Tier, Usage } from './types.js';
 
 export interface ExecutionContext {
 	/** A copy of the plan: read it, never change it. */
@@ -231,6 +231,10 @@ export interface RemoteTaskRequest {
 	dataClass: Plan['dataClass'];
 	task: Task;
 	inputs: Record<string, TaskResult>;
+	/** The tier the coordinator chose for the task, for a side that routes on its own. */
+	tier?: Tier;
+	/** The model the coordinator chose (`ownModel: false`): the other side runs exactly this one or refuses. */
+	decision?: RoutingDecision;
 }
 
 export interface RemoteTaskReply {
@@ -264,7 +268,15 @@ export function remoteExecutor(options: RemoteExecutorOptions): Executor {
 		description: options.description ?? `Runs tasks on ${base}.`,
 		usesModel: options.ownModel === false,
 		async execute(context) {
-			const body: RemoteTaskRequest = { planId: context.plan.id, attempt: attemptOf(context), dataClass: context.plan.dataClass, task: context.task as Task, inputs: context.inputs };
+			const body: RemoteTaskRequest = {
+				planId: context.plan.id,
+				attempt: attemptOf(context),
+				dataClass: context.plan.dataClass,
+				task: context.task as Task,
+				inputs: context.inputs,
+				tier: context.task.need?.tier ?? context.plan.classification.tier,
+				...(options.ownModel === false && context.decision ? { decision: context.decision } : {}),
+			};
 			const res = await doFetch(`${base}/v1/tasks`, { method: 'POST', headers, body: JSON.stringify(body), signal: context.signal });
 			if (!res.ok) throw await fail(res);
 			const reply = (await res.json()) as RemoteTaskReply;

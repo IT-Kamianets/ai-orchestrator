@@ -10,8 +10,8 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import type { Approver } from '@wawjs/ai-core';
 import type { ExecutionContext, Executor, RemoteTaskReply, RemoteTaskRequest } from './executor.js';
-import type { Router } from './route.js';
-import type { Plan, TaskResult, Usage } from './types.js';
+import { RoutingError, type Router } from './route.js';
+import type { Plan, RoutingDecision, TaskResult, Usage } from './types.js';
 
 export interface ServeTasksOptions {
 	executor: Executor;
@@ -107,7 +107,20 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 
 	class UnknownEffect extends Error {}
 
-	const run = async (request: RemoteTaskRequest, signal: AbortSignal): Promise<RemoteTaskReply> => {
+	/**
+	 * The model for a request, chosen before anything is recorded. A coordinator's decision is pinned: this side runs
+	 * that model or refuses, never another one in its name.
+	 */
+	const choose = (request: RemoteTaskRequest): RoutingDecision | undefined => {
+		if (!options.router || options.executor.usesModel === false) return undefined;
+		const tier = request.task.need?.tier ?? request.tier ?? 'medium';
+		const need = { ...request.task.need, dataClass: request.dataClass, tier, ...(request.decision ? { pin: request.decision.key } : {}) };
+		const decision = options.router.select(need);
+		if (request.decision && decision.key !== request.decision.key) throw new RoutingError(`${request.decision.key} is not available here`);
+		return decision;
+	};
+
+	const run = async (request: RemoteTaskRequest, signal: AbortSignal, decision?: RoutingDecision): Promise<RemoteTaskReply> => {
 		const { planId, task, attempt } = request;
 		const usage: Usage = { inputTokens: 0, outputTokens: 0 };
 		await write(planId, task.id, { state: 'running', attempt, updatedAt: new Date().toISOString() });
@@ -115,7 +128,7 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 			id: planId,
 			prompt: '',
 			dataClass: request.dataClass,
-			classification: { intent: 'action', confidence: 1, tier: task.need?.tier ?? 'medium', reason: 'remote task' },
+			classification: { intent: 'action', confidence: 1, tier: task.need?.tier ?? request.tier ?? 'medium', reason: 'remote task' },
 			state: 'running',
 			tasks: [task],
 			replans: 0,
@@ -134,9 +147,7 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 				usage.outputTokens += u.outputTokens;
 			},
 		};
-		if (options.router && options.executor.usesModel !== false) {
-			context.decision = options.router.select({ ...task.need, dataClass: request.dataClass, tier: task.need?.tier ?? 'medium' });
-		}
+		if (decision) context.decision = decision;
 		let result: TaskResult;
 		try {
 			result = await options.executor.execute(context);
@@ -185,8 +196,15 @@ export async function serveTasks(options: ServeTasksOptions): Promise<TaskServer
 				}
 				let job = running.get(key);
 				if (!job) {
+					let decision: RoutingDecision | undefined;
+					try {
+						decision = choose(request);
+					} catch (error) {
+						// Nothing ran and nothing is recorded: the coordinator may send it elsewhere.
+						return send(res, 422, { error: 'unroutable', message: error instanceof Error ? error.message : String(error) });
+					}
 					const controller = new AbortController();
-					job = run(request, controller.signal).finally(() => running.delete(key));
+					job = run(request, controller.signal, decision).finally(() => running.delete(key));
 					running.set(key, job);
 				}
 				try {
