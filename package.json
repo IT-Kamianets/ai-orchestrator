@@ -1,0 +1,68 @@
+{
+  "name": "@wawjs/ai-orchestrator",
+  "version": "0.0.0",
+  "description": "Shared orchestration for AI ITKP agents: model registry, load balancing, request routing, local task plans, delegation and verified results.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "AI.md",
+    "BREAKING.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IT-Kamianets/ai-orchestrator.git"
+  },
+  "homepage": "https://ai.itkamianets.com/packages/ai-orchestrator",
+  "bugs": {
+    "url": "https://github.com/IT-Kamianets/ai-orchestrator/issues"
+  },
+  "keywords": [
+    "orchestration",
+    "routing",
+    "llm",
+    "agent",
+    "ai",
+    "itkamianets",
+    "ai-itkp"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "test": "npm run build && node --test \"test/**/*.test.js\"",
+    "prepublishOnly": "npm test",
+    "prepare": "npm run build",
+    "changeset": "changeset",
+    "changeset:version": "changeset version",
+    "release": "node scripts/release.mjs",
+    "release:dry-run": "node scripts/release.mjs --dry-run",
+    "release:preview": "pkg-pr-new publish"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "7.1.2",
+    "@changesets/changelog-github": "2.0.1",
+    "@changesets/cli": "3.2.0",
+    "pkg-pr-new": "0.0.95"
+  },
+  "dependencies": {
+    "@wawjs/ai-core": "0.4.3"
+  }
+}

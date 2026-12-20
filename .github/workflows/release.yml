@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - .changeset/**
+  workflow_dispatch:
+
+concurrency: ${{ github.workflow }}-${{ github.ref }}
+
+permissions:
+  contents: write
+  id-token: write # npm trusted publishing (OIDC) and provenance
+  issues: read
+  pull-requests: write
+
+env:
+  NODE_VERSION: 24
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    if: github.repository == 'IT-Kamianets/ai-orchestrator'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install dependencies
+        run: npm ci
+      - name: Create the release pull request or publish to npm
+        id: changesets
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          # scripts/release.mjs builds, publishes ./ with --provenance when the version is not on npm yet, and
+          # writes the tag @wawjs/ai-orchestrator@<version> to CHANGESETS_OUTPUT for this action (`changeset publish`
+          # would tag a single-package repository as v<version>).
+          publish-script: npm run release
+          version-script: npm run changeset:version
+          commit-message: 'chore(release): publish'
+          pr-title: 'chore(release): publish'
+          # A tag and a GitHub release per version; the release notes are the CHANGELOG.md entry, with links
+          # to the pull requests.
+          create-github-releases: true
+          push-git-tags: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
